@@ -1,0 +1,51 @@
+# Unified Execution Core
+
+Core-owned requirements extracted from the [OLS-4671 specification](https://github.com/openshift/ols/pull/136). This is a target contract, not a claim that all chat cutover capabilities are implemented. See [ARCHITECTURE.md](../../../ARCHITECTURE.md) for the library layout and current execution interface.
+
+## Library boundary
+
+- Chat and batch share a DeepAgents execution engine. The distribution is `lightspeed-agent-base`; the Python import is `lightspeed_agent_core`.
+- The core does not depend on either host and does not implement HTTP, SSE, Kubernetes publication, quota policy, or conversation persistence. Hosts supply model configuration, filesystem policy, and admitted MCP connections.
+- Use the existing sandbox implementation for shared execution concerns. Features used by only one host must remain host-owned or opt-in and disabled by default. Batch does not enable approval, turn-limit pauses, or tool retries.
+
+## Extraction and verification
+
+[OLS-5055](https://redhat.atlassian.net/browse/OLS-5055) extracts the sandbox
+DeepAgents implementation without changing provider routing, tool behavior,
+inspection, normalized events, usage accounting, or tracing. Existing offline
+sandbox tests that exercise the extracted behavior belong in the core suite.
+They must pass in standalone core CI without provider credentials or network
+access during test execution. Cite the core CI result as extraction evidence;
+a local test run does not replace it.
+
+## Execution and routing
+
+- `AgentExecutor` takes a model family or a resolved route. One router owns provider selection and model construction. Provider SDKs use optional extras; unsupported or unavailable routes must fail clearly. Retrieval dependencies do not belong in the core.
+- Execution mode is independent of how the caller consumes results. Chat rejects output schemas; batch can shape and validate final output against a non-empty schema.
+- `streaming_query()` emits typed events incrementally. `batch_query()` consumes and closes the same stream and returns its terminal result, or raises if none arrives. A streaming caller that stops early closes its stream. Cancellation releases query-scoped resources.
+- The target chat profile uses a request-scoped in-memory backend with no shell or host filesystem access and excludes `execute`, `write_file`, and `edit_file`. Batch retains its existing filesystem and tool policy. Neither profile requires persisted DeepAgents threads or checkpoints.
+
+## Context management
+
+- Use DeepAgents’ built-in eviction and summarization within a run, with the SDK defaults. The caller supplies the context window if no model profile provides it. Do not duplicate in-run budgeting or offload storage in core.
+- [OLS-5060](https://redhat.atlassian.net/browse/OLS-5060): Emit normalized compaction start before invoking the summary model, and completion with elapsed duration only after summary generation succeeds. If summary generation fails, propagate the failure without emitting completion. Normalize provider context-overflow errors inside the graph so DeepAgents can attempt reactive recovery. Surface `ContextWindowExceeded` only when the input still cannot fit or recovery fails. Prefer structured provider error codes; use documented message patterns only when codes are unavailable. The host owns history preparation and maps the normalized events and errors to its API.
+
+## Tool safety and telemetry
+
+- Inspect model-visible tool results and errors before they reach the model or are evicted to the backend. A rejected result stops the run; no later agent or shaping call runs. Do not emit pending or rejected tool output as result events or retract results already accepted and emitted.
+- Preserve sandbox wrapping, redaction, and inspection diagnostics. Preserve the distinction between model-visible results and redaction-sanitized native tool-span evidence, subject to the applicable audit policy.
+- Report token usage for all model calls, including auxiliary calls such as summarization and inspection. Preserve GenAI tracing and correlation. Export configuration, wire formatting, and quota policy remain host responsibilities.
+- Honor the supplied run deadline and use it to bound inspection. For interactive pause support, the run budget pauses while waiting for a host decision.
+
+## Planned interactive hooks
+
+These are chat cutover requirements, not prerequisites for standalone batch use:
+
+- Approval middleware asks a host-supplied approver inside the tool call. It does not use durable LangGraph interrupts; denied or expired decisions produce a non-retryable tool error.
+- [OLS-5061](https://redhat.atlassian.net/browse/OLS-5061): When configured, invoke the host-supplied quota gate before every agent, inspection, summary, and Stop model call. Report usage after each call so the host can debit it before the next dispatch. If the gate denies a call, do not dispatch it. Continue grants more steps, not more quota. The host retains soft-cap policy and client-facing error mapping.
+- [OLS-5062](https://redhat.atlassian.net/browse/OLS-5062): Count LangGraph steps and pause at a threshold below the fixed hard recursion ceiling. Continue advances the threshold and resumes the same live graph without resetting the counter. Pending decisions are bounded, request-scoped, and cleared on decision, expiry, or cancellation. Expiry and non-interactive requests take the Stop path. Stop reuses captured progress and makes at most one tools-disabled finalization call, subject to the quota gate. If the provider still requests tools, ignore them and end with the fixed turn-limit fallback. A disconnect cancels the run; there is no durable resume.
+- [OLS-5063](https://redhat.atlassian.net/browse/OLS-5063) is the downstream console contract, not a core requirement. The console’s Continue/Stop controls, decision payloads, and Stop-versus-Cancel behavior remain in the [console spec](https://github.com/openshift/lightspeed-console/pull/2936). OLS HTTP/SSE mapping and service integration remain in the [service spec](https://github.com/openshift/lightspeed-service/pull/3203).
+
+## Distribution
+
+The standalone release contract is a Git tag with an attached source distribution. Publishing to a package index is not required. Consumer pinning, Hermeto configuration, and rollout gates are tracked in the OLS integration spec, not here.
