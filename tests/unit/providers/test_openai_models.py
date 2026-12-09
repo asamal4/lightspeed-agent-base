@@ -1482,3 +1482,37 @@ def test_mantle_sends_signed_responses_request(monkeypatch: pytest.MonkeyPatch) 
         )
     )
     model.root_client.responses.create(model="openai.gpt-6-luna", input="test")  # type: ignore[attr-defined]
+
+
+@pytest.mark.usefixtures("http_clients")
+def test_openai_compatible_schema_strips_regex_patterns() -> None:
+    """Regex patterns break vLLM grammar backends; strip them for shaping (OLS-5065)."""
+    from lightspeed_agent_core.providers.models.openai import (
+        openai_compatible_structured_output_schema,
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "namespace": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                "maxLength": 63,
+            },
+            "action": {"type": "string", "enum": ["True", "False"]},
+        },
+        "required": ["namespace", "action"],
+    }
+    result = openai_compatible_structured_output_schema(schema)
+
+    import json
+
+    assert result["name"] == "structured_output"
+    assert result["strict"] is False
+    # Pattern is stripped from the shaping schema.
+    assert "pattern" not in json.dumps(result["schema"])
+    # Other keywords survive.
+    assert result["schema"]["properties"]["namespace"]["maxLength"] == 63
+    assert result["schema"]["properties"]["action"]["enum"] == ["True", "False"]
+    # The input schema is not mutated.
+    assert "pattern" in schema["properties"]["namespace"]
