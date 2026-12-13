@@ -194,6 +194,14 @@ async def test_classifier_uses_function_calling_when_model_supports_structured_o
         ({"response_metadata": {"finish_reason": "content_filter"}}, "refusal"),
         ({"response_metadata": {"finish_reason": "SAFETY"}}, "refusal"),
         ({"response_metadata": {"finish_reason": "RAW-UNKNOWN-STATUS"}}, "invalid_envelope"),
+        (
+            {"response_metadata": {"finish_reason": "end_turn", "stop_reason": "stop_sequence"}},
+            "invalid_envelope",
+        ),
+        (
+            {"response_metadata": {"finish_reason": "stop_sequence", "stop_reason": "end_turn"}},
+            "invalid_envelope",
+        ),
         ({"additional_kwargs": {"refusal": "RAW-REFUSAL-SECRET"}}, "refusal"),
         ({"content": [{"type": "refusal", "refusal": "RAW-REFUSAL-SECRET"}]}, "refusal"),
         (
@@ -260,6 +268,9 @@ async def test_classifier_checks_raw_safety_metadata_even_for_parsed_decisions(
         {"stop_reason": "tool_use"},
         {"stop_reason": "end_turn"},
         {"stop_reason": "stop_sequence"},
+        {"finish_reason": "tool_use", "stop_reason": "tool_use"},
+        {"finish_reason": "end_turn", "stop_reason": "end_turn"},
+        {"finish_reason": "stop_sequence", "stop_reason": "stop_sequence"},
         {"status": "completed"},
     ],
 )

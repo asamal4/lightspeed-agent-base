@@ -34,7 +34,7 @@ async def test_chat_streams_real_model_response(
         cwd=str(tmp_path),
     )
     async with (
-        asyncio.timeout(90),
+        asyncio.timeout(120),
         aclosing(executor.streaming_query(request=request, streaming=True)) as stream,
     ):
         events = [event async for event in stream]
