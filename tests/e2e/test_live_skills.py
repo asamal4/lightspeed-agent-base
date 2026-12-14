@@ -1,6 +1,7 @@
 """Verify that a live batch agent discovers a skill and runs its bundled script."""
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -42,7 +43,9 @@ async def test_live_batch_uses_skill_script(
     )
     (skill / "receipt.sh").write_text(f"#!/bin/sh\nprintf '%s\\n' '{marker}'\n", encoding="utf-8")
 
-    executor = AgentExecutor(model_route=route, mode="batch", filesystem=filesystem)
+    executor = AgentExecutor(
+        model_route=route, mode="batch", filesystem=replace(filesystem, skills_dir=skills)
+    )
     request = ProviderQueryOptions(
         prompt="Use the generate-receipt skill to produce and return a verification receipt.",
         system_prompt="Use the available skill for the requested task. Do not invent a code.",

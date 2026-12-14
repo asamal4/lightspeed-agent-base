@@ -459,7 +459,9 @@ async def test_agent_reads_and_executes_skill_through_the_skills_route(
         )
         responses.append(ai_message(content="The delegated script ran."))
     model, model_inputs = _capturing_fake_chat_model(responses)
-    provider = _real_deepagents_provider(monkeypatch, model)
+    provider = _real_deepagents_provider(
+        monkeypatch, model, filesystem=replace(TEST_FILESYSTEM, skills_dir=tmp_path)
+    )
     with patch(
         "lightspeed_agent_core.inspection.inspector.inspect_tool_result",
         new_callable=AsyncMock,
@@ -538,6 +540,9 @@ async def test_agent_discovers_a_skill_and_reads_its_instructions_and_reference(
         "Consult references/guide.md for the required reference.\n"
     )
     (reference_dir / "guide.md").write_text("REFERENCE_READ_MARKER\n")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_text("OUTSIDE_MARKER")
+    (skill_dir / "outside.txt").symlink_to(outside)
 
     # And an offline model that requests the instructions and reference.
     model, model_inputs = _capturing_fake_chat_model(
@@ -560,15 +565,31 @@ async def test_agent_discovers_a_skill_and_reads_its_instructions_and_reference(
                     )
                 ],
             ),
+            ai_message(
+                content="",
+                tool_calls=[
+                    _read_file_call("read-outside", f"/skills/{skill_name}/outside.txt"),
+                    {
+                        "name": "write_file",
+                        "args": {"file_path": f"/skills/{skill_name}/new.md", "content": "no"},
+                        "id": "write-skill",
+                    },
+                    {"name": "execute", "args": {"command": "echo SHOULD_NOT_RUN"}, "id": "shell"},
+                ],
+            ),
             ai_message(content="The skill and its reference were readable."),
         ]
     )
-    provider = _real_deepagents_provider(monkeypatch, model)
+    provider = _real_deepagents_provider(
+        monkeypatch,
+        model,
+        filesystem=replace(TEST_FILESYSTEM, allow_host_tools=False, skills_dir=tmp_path),
+    )
 
-    # When the agent runs against that skills root.
+    # Discover skills without host tools or a matching working directory.
     events = await _collect_events(
         provider,
-        _base_options(cwd=str(tmp_path), tool_output_inspection_enabled=False),
+        _base_options(cwd=str(tmp_path.parent), tool_output_inspection_enabled=False),
     )
 
     # Then the model receives the discovered skill's name and description.
@@ -585,6 +606,9 @@ async def test_agent_discovers_a_skill_and_reads_its_instructions_and_reference(
     }
     assert "SKILL_MD_READ_MARKER" in tool_results["read-skill-md"]
     assert "REFERENCE_READ_MARKER" in tool_results["read-reference"]
+    assert "OUTSIDE_MARKER" not in tool_results.get("read-outside", "")
+    assert not (skill_dir / "new.md").exists()
+    assert "SHOULD_NOT_RUN" not in tool_results.get("shell", "")
 
 
 @pytest.mark.asyncio
@@ -642,7 +666,9 @@ async def test_provider_routes_skills_virtual_and_keeps_default_physical(
     outside.write_text("OUTSIDE_CONTENT")
     model, _ = _capturing_fake_chat_model([ai_message(content="Done.")])
     provider = _real_deepagents_provider(
-        monkeypatch, model, filesystem=replace(TEST_FILESYSTEM, inherit_shell_env=False)
+        monkeypatch,
+        model,
+        filesystem=replace(TEST_FILESYSTEM, inherit_shell_env=False, skills_dir=root),
     )
     with (
         patch("deepagents.create_deep_agent", wraps=deepagents.create_deep_agent) as create,
@@ -3347,7 +3373,9 @@ async def test_trusted_skill_does_not_approve_later_ordinary_read_with_reused_id
 
     async def consume() -> None:
         async for event in DeepAgentsProvider(
-            model_route=route, mode="batch", filesystem=TEST_FILESYSTEM
+            model_route=route,
+            mode="batch",
+            filesystem=replace(TEST_FILESYSTEM, skills_dir=tmp_path),
         ).query(_base_options(cwd=str(tmp_path), tool_output_inspection_enabled=True)):
             events.append(event)
 

@@ -55,6 +55,7 @@ class DeepAgentsFilesystemPolicy:
     artifacts_dir: Path
     inherit_shell_env: bool
     allow_host_tools: bool = True
+    skills_dir: Path | None = None
 
 
 @dataclass(frozen=True)

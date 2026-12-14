@@ -363,8 +363,24 @@ class DeepAgentsProvider(AgentProvider):
                     **(chat_model.profile or {}),
                     "max_input_tokens": self._max_input_tokens,
                 }
-            skills_root = None
-            input_permissions: list[Any] = []
+            from deepagents.middleware.filesystem import FilesystemPermission
+
+            skills_root = (
+                str(self._filesystem.skills_dir.resolve())
+                if self._filesystem.skills_dir is not None
+                else None
+            )
+            permissions: list[Any] = []
+            routes: dict[str, Any] = {}
+            if skills_root is not None:
+                routes["/skills/"] = FilesystemBackend(root_dir=skills_root, virtual_mode=True)
+                permissions.append(
+                    FilesystemPermission(
+                        operations=["write"],
+                        paths=["/skills/", "/skills/**", "/skills/.*", "/skills/.*/**"],
+                        mode="deny",
+                    )
+                )
             backend: CompositeBackend | StateBackend
             if self._filesystem.allow_host_tools:
                 local_backend = LocalShellBackend(
@@ -373,23 +389,19 @@ class DeepAgentsProvider(AgentProvider):
                     inherit_env=self._filesystem.inherit_shell_env,
                     max_output_bytes=MAX_TOOL_RETURN_CHARS,
                 )
-                skills_root = str(local_backend.cwd)
-                # SDK-native skills layout: the skills root is a virtual CompositeBackend
-                # route, so file tools advertise /skills/<name>/... while the SDK's
-                # FilesystemMiddleware injects the virtual-to-host path mapping that the
-                # shell needs (deepagents #3050/#3762 pattern). The default backend keeps
-                # physical paths for general work; artifacts stay in the agent home.
-                skills_backend = FilesystemBackend(root_dir=skills_root, virtual_mode=True)
                 input_route, input_backend, input_permissions = _startup_input_isolation(
                     str(self._filesystem.startup_input_dir)
                 )
+                routes[input_route] = input_backend
+                permissions.extend(input_permissions)
                 backend = CompositeBackend(
                     default=local_backend,
-                    routes={"/skills/": skills_backend, input_route: input_backend},
+                    routes=routes,
                     artifacts_root=str(self._filesystem.artifacts_dir),
                 )
+            elif routes:
+                backend = CompositeBackend(default=StateBackend(), routes=routes)
             else:
-                # No host filesystem or subprocess tools in credential-bearing runners.
                 backend = StateBackend()
 
             instruction = TOOL_DATA_TRUST_INSTRUCTION.strip()
@@ -405,7 +417,7 @@ class DeepAgentsProvider(AgentProvider):
                 "model": chat_model,
                 "backend": backend,
                 "system_prompt": effective_system_prompt,
-                "permissions": input_permissions,
+                "permissions": permissions,
             }
 
             if options.tool_output_inspection_enabled:
