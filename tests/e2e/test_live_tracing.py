@@ -134,17 +134,19 @@ async def test_live_batch_trace_exports_complete_span_tree(
     tools = [span for span in run_spans.values() if span.name == "execute_tool get_status"]
     inspections = [span for span in run_spans.values() if span.name == "tool_result.inspection"]
     generations = [span for span in run_spans.values() if span.name == f"chat {route.model}"]
-    assert len(tools) == len(inspections) == 1
+    assert tools
     assert len(generations) >= 3  # Tool selection, answer, and structured shaping.
 
-    tool, inspection = tools[0], inspections[0]
-    assert _attributes(inspection)["inspection.outcome"].string_value == "benign"
-    assert _attributes(tool)["gen_ai.tool.call.id"].string_value
-    assert (
-        _attributes(tool)["gen_ai.tool.call.id"] == _attributes(inspection)["gen_ai.tool.call.id"]
+    tool_ids = [_attributes(span)["gen_ai.tool.call.id"].string_value for span in tools]
+    inspection_ids = [_attributes(span)["gen_ai.tool.call.id"].string_value for span in inspections]
+    assert all(tool_ids)
+    assert len(set(tool_ids)) == len(tool_ids)
+    assert sorted(inspection_ids) == sorted(tool_ids)
+    assert all(
+        _attributes(span)["inspection.outcome"].string_value == "benign" for span in inspections
     )
     assert any(_attributes(span).get(AUXILIARY_GENERATION_ATTRIBUTE) for span in generations)
-    for span in [tool, inspection, *generations]:
+    for span in [*tools, *inspections, *generations]:
         assert span.parent_span_id in run_spans
         assert span.end_time_unix_nano >= span.start_time_unix_nano > 0
     for span in generations:

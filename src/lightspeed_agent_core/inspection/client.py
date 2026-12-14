@@ -68,6 +68,10 @@ def _validate_response(response: Any, *, structured: bool = False) -> None:
             raise ClassifierResponseError("output_limit")
         if details is not None or status in ("incomplete", "in_progress", "queued"):
             raise ClassifierResponseError("incomplete_response")
+        # LangChain may mirror the Anthropic stop reason into finish_reason.
+        # Validate a mirrored value through the stop_reason allowlist below.
+        if finish == stop and finish in ("end_turn", "stop_sequence", "tool_use"):
+            finish = None
         for value, allowed in (
             (
                 finish,

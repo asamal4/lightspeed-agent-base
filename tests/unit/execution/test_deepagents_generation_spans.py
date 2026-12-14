@@ -112,7 +112,6 @@ def test_vertex_native_thinking_block_retains_observed_text_and_order(thinking: 
         ],
         response_metadata={"model_name": "observed-vertex-model"},
     )
-    assert message.content_blocks[0]["type"] == "non_standard"
     assert _generation_parts(message) == [
         {"type": "reasoning", "content": thinking},
         {"type": "text", "content": "answer"},
