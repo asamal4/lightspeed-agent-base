@@ -18,8 +18,9 @@ make build       # Build the wheel and source distribution
 make check-sdist # Verify clean installs, then save the tested archive to dist/
 ```
 
-Codecov uploads run only in supported Prow jobs with repository credentials.
-Local tests do not upload. Never put credentials in code, fixtures, or logs.
+Codecov uploads run only in the Konflux CI unit-test job: the token reaches
+only the dedicated upload step, never the test steps or local runs. Never put
+credentials in code, fixtures, or logs.
 
 ## Code conventions
 

@@ -14,6 +14,19 @@ that still allow loopback tests. No PR task publishes a GitHub Release.
 A Konflux maintainer must register this repository for Pipelines as Code and
 verify that a PR triggers the run before making the check required.
 
+The unit task also publishes the coverage report to Codecov from a dedicated
+upload step that soft-fails: codecov problems never block CI, and the logs
+state clearly whether the upload succeeded, failed, or was skipped. The
+upload step alone reads the `ols-codecov-token-lightspeed-agent-base` secret
+in the tenant namespace; the test steps run without any Codecov credentials.
+A Konflux maintainer must create that secret before the first upload.
+
+## Pushes to main
+
+`.tekton/push.yaml` runs the same unit and verify tasks for every push to
+`main`. Its Codecov upload establishes the project coverage baseline for the
+repository.
+
 ## Test a PR sdist
 
 Konflux builds and install-tests the sdist from the exact PR commit, then
