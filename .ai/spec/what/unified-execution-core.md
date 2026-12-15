@@ -21,7 +21,7 @@ a local test run does not replace it.
 ## Execution and routing
 
 - `AgentExecutor` takes a model family or a resolved route. One router owns provider selection and model construction. Provider SDKs use optional extras; unsupported or unavailable routes must fail clearly. Retrieval dependencies do not belong in the core.
-- Execution mode is independent of how the caller consumes results. Chat rejects output schemas; batch can shape and validate final output against a non-empty schema.
+- Execution mode is independent of how the caller consumes results. Chat rejects output schemas; batch can shape and validate final output against a non-empty schema. The batch shaping prompt must populate fields only from the agent run output: it must never invent placeholder entries, must return a required object or array with no data as an empty object or empty array when the schema permits it instead of fabricating entries, and must omit a list entry whose required fields are empty rather than return a hedged entry. Entry-level normalization of model hedging (for example dropping rules that violate the consumer's schema) stays host-owned.
 - `streaming_query()` emits typed events incrementally. `batch_query()` consumes and closes the same stream and returns its terminal result, or raises if none arrives. A streaming caller that stops early closes its stream. Cancellation releases query-scoped resources.
 - The target chat profile uses a request-scoped in-memory backend with no shell or host filesystem access and excludes `execute`, `write_file`, and `edit_file`. Batch retains its existing filesystem and tool policy. Neither profile requires persisted DeepAgents threads or checkpoints.
 
