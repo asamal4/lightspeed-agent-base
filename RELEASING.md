@@ -50,29 +50,39 @@ make publish VERSION=0.2.0   # optional explicit stable version
 ```
 
 The command opens a version-bump PR updating `pyproject.toml` and `uv.lock`. It does not change your checkout
-or bypass review. Merging the bump does not publish. Test one Konflux Quay sdist
-for the release version in both Service and Sandbox. Then run the **Publish
-verified Quay sdist** workflow on `main`, supplying its immutable Quay reference
-and the tested sdist SHA-256. The workflow checks the archive hash, name, and
-version, then uploads the same bytes to PyPI without rebuilding.
+or bypass review. Merging the bump does not publish. Konflux builds and checks
+release candidates; only an authorized maintainer uploads to PyPI, manually.
+Test one Konflux Quay sdist for the release version in both Service and Sandbox.
+Record its immutable OCI reference and sdist SHA-256 with both test results.
 
-Configure the PyPI project’s Trusted Publisher for
-`openshift/lightspeed-agent-base`, workflow `publish.yaml`, environment `pypi`.
-Restrict that GitHub environment to `main` and configure the required release
-reviewers. The verification job has read-only repository access; only the publish job
-can request an OIDC token. It does not create a GitHub tag or Release.
-Verify the published sdist’s SHA-256 against the tested archive before updating
-consumer pins. PyPI release files cannot be overwritten.
-
-For an authorized manual upload of an already verified sdist:
+After the version-bump PR merges, update your trusted local checkout to the
+reviewed release commit. Confirm that its `pyproject.toml` contains the version
+you intend to release, then run this one command with the recorded values:
 
 ```bash
-make publish-pypi SDIST=/absolute/path/to/lightspeed_agent_base-X.Y.Z.tar.gz
 make publish-pypi-from-quay OCI_REF='quay.io/<repository>@sha256:<oci-digest>' SDIST_SHA256='<tested-sdist-hash>'
 ```
 
-Substitute real values before running the commands. Both targets upload only
-one sdist and prompt for a PyPI API token if one is not already configured.
-Consumers adopt the release in separate PRs: pin the PyPI version and use the
-matching PyPI sdist URL and SHA-256 for hermetic builds. A plain install
+The target downloads the artifact by digest, checks that it contains exactly
+one sdist, verifies the SHA-256 and checks the project name and version against
+`pyproject.toml`. It also requires the release version to be newer than the
+latest stable PyPI release. It runs Twine's metadata checks, then uploads
+those same bytes without rebuilding. No separate download or file selection is
+needed. The target does not create a GitHub tag or Release.
+
+Before uploading, sign in to [PyPI account settings](https://pypi.org/manage/account/)
+with a Maintainer or Owner account and create an API token scoped to
+`lightspeed-agent-base`. Paste the full `pypi-...` token at Twine’s password
+prompt; the target already sets the username to `__token__`. Use the token
+only from your trusted local terminal. Don’t put it in the command line, CI,
+logs, or source control.
+
+If you already have the archive locally, `make publish-pypi SDIST=/path/to/archive.tar.gz`
+is an alternative, not a second step. Verify that the local file matches the
+tested SHA-256 before using it.
+
+Verify the published PyPI sdist's SHA-256 against the tested archive before
+updating consumer pins. PyPI release files cannot be overwritten. Consumers
+adopt the release in separate PRs: pin the PyPI version and use the matching
+PyPI sdist URL and SHA-256 for hermetic builds. A plain install
 includes the SDKs for all supported providers.

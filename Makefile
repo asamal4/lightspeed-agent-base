@@ -27,6 +27,7 @@ publish-pypi: export RELEASE_SDIST = $(SDIST)
 publish-pypi: ## Upload a verified sdist to PyPI (SDIST=/path/to/file.tar.gz)
 	@case "$$RELEASE_SDIST" in *.tar.gz) ;; *) echo 'Usage: make publish-pypi SDIST=/path/to/file.tar.gz' >&2; exit 2;; esac
 	@test -f "$$RELEASE_SDIST" || { echo 'Release sdist not found' >&2; exit 2; }
+	$(UV) run --locked --group release python scripts/check-release-sdist.py "$$RELEASE_SDIST"
 	$(UV) run --locked --group release twine check --strict -- "$$RELEASE_SDIST"
 	$(UV) run --locked --group release twine upload --repository-url https://upload.pypi.org/legacy/ --username __token__ -- "$$RELEASE_SDIST"
 

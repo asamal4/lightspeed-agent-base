@@ -14,6 +14,7 @@ import uuid
 from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -24,7 +25,6 @@ from lightspeed_agent_core.execution_types import (
     MAX_TOOL_RETURN_CHARS,
     AgentProvider,
     ApprovalRequestedEvent,
-    ContentBlockStopEvent,
     ContinuationRequestedEvent,
     ContinuationResponse,
     ExecutionMode,
@@ -37,9 +37,7 @@ from lightspeed_agent_core.execution_types import (
     ResultEvent,
     RHOKPCitation,
     SkillLoadStartedEvent,
-    StreamChunkType,
     TextDeltaEvent,
-    ThinkingDeltaEvent,
     ToolCallEvent,
     ToolResultEvent,
     stringify,
@@ -52,6 +50,7 @@ from lightspeed_agent_core.interaction.tool_approval import (
     ToolApprovalDecision,
     check_tool_approval,
 )
+from lightspeed_agent_core.providers.deepagents_events import DeepAgentsEventFormatter
 from lightspeed_agent_core.providers.deepagents_finalization import (
     _close_model_clients,
     _finalize_stopped_chat,
@@ -130,55 +129,39 @@ def _startup_input_isolation(input_dir: str) -> tuple[str, Any, list[Any]]:
     return prefix, empty, [rule]
 
 
-def _tool_call_events(msg: Any) -> list[ProviderEvent]:
-    """Map complete parsed tool calls to provider events."""
-    return [
-        ToolCallEvent(
-            name=tc.get("name", ""),
-            input=json.dumps(tc.get("args", {})),
-            call_id=tc.get("id", ""),
-        )
-        for tc in msg.tool_calls or []
-    ]
+@dataclass(frozen=True)
+class _PendingToolResult:
+    """A sanitized result waiting for its inspection acknowledgement."""
+
+    signature: tuple[str, str, str, str]
+    tool_name: str
+    event: ToolResultEvent
+    artifact: Any
 
 
-def _process_ai_message(
-    msg: Any,
-    *,
-    include_tool_calls: bool = True,
-) -> tuple[list[ProviderEvent], str]:
-    """Map one AIMessage chunk to provider events and text."""
-    events: list[ProviderEvent] = _tool_call_events(msg) if include_tool_calls else []
-    text_delta = ""
+@dataclass
+class _ToolStreamState:
+    """Tool state owned by one query; pending results are not recovery evidence."""
 
-    for block in getattr(msg, "content_blocks", []):
-        btype = block["type"] if isinstance(block, dict) else getattr(block, "type", "")
-        if btype == "reasoning":
-            reasoning = (
-                block.get("reasoning", "")
-                if isinstance(block, dict)
-                else getattr(block, "reasoning", "")
-            )
-            if reasoning:
-                events.append(ThinkingDeltaEvent(thinking=reasoning))
-        elif btype == "text":
-            text = block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
-            if text:
-                events.append(TextDeltaEvent(text=text))
-                text_delta += text
+    pending_tool_results: list[_PendingToolResult] = field(default_factory=list)
+    call_targets: dict[str, dict[str, str]] = field(default_factory=dict)
+    citations: dict[str, RHOKPCitation] = field(default_factory=dict)
+    evidence: deque[str] = field(default_factory=lambda: deque(maxlen=16))
+    dropped_evidence: int = 0
 
-    if not getattr(msg, "content_blocks", None) and msg.content:
-        content = msg.content if isinstance(msg.content, str) else stringify(msg.content)
-        if content and not msg.tool_calls:
-            events.append(TextDeltaEvent(text=content))
-            text_delta += content
-
-    if any(event.type == "thinking_delta" for event in events) and (
-        msg.type != "AIMessageChunk" or getattr(msg, "chunk_position", None) == "last"
-    ):
-        events.append(ContentBlockStopEvent())
-
-    return events, text_delta
+    def release_accepted_results(
+        self, signatures: set[tuple[str, str, str, str]]
+    ) -> list[_PendingToolResult]:
+        """Remove acknowledged results in queue order without retaining a trust grant."""
+        released = []
+        remaining = []
+        for pending in self.pending_tool_results:
+            if pending.signature in signatures:
+                released.append(pending)
+            else:
+                remaining.append(pending)
+        self.pending_tool_results = remaining
+        return released
 
 
 class DeepAgentsProvider(AgentProvider):
@@ -247,11 +230,8 @@ class DeepAgentsProvider(AgentProvider):
         from lightspeed_agent_core.inspection.tool_data import _wrap_tool_output
         from lightspeed_agent_core.redaction.engine import Redactor
 
-        citations: dict[str, RHOKPCitation] = {}
-        evidence: deque[str] = deque(maxlen=16)
-        dropped_evidence = 0
+        state = _ToolStreamState()
         stop_requested = False
-        call_targets: dict[str, dict[str, str]] = {}
         recovered = False
 
         def remember_target(event: ProviderEvent) -> None:
@@ -268,9 +248,9 @@ class DeepAgentsProvider(AgentProvider):
                 for key in ("namespace", "name", "resource", "kind", "file_path")
                 if isinstance(value := arguments.get(key), str)
             }
-            if len(call_targets) >= 32:
-                del call_targets[next(iter(call_targets))]
-            call_targets[event.call_id] = target
+            if len(state.call_targets) >= 32:
+                del state.call_targets[next(iter(state.call_targets))]
+            state.call_targets[event.call_id] = target
 
         def retain_citations(event: ToolResultEvent, artifact: Any) -> None:
             if (
@@ -291,15 +271,16 @@ class DeepAgentsProvider(AgentProvider):
                 if self._redaction_rules is not None:
                     url = Redactor.redact(url, self._redaction_rules).text
                     title = Redactor.redact(title, self._redaction_rules).text
-                citations.setdefault(url, RHOKPCitation(text="", doc_url=url, doc_title=title))
+                state.citations.setdefault(
+                    url, RHOKPCitation(text="", doc_url=url, doc_title=title)
+                )
 
         def retain_evidence(tool_name: str, event: ToolResultEvent) -> None:
-            nonlocal dropped_evidence
-            target = call_targets.pop(event.call_id, {})
+            target = state.call_targets.pop(event.call_id, {})
             if event.error_type is None:
-                if len(evidence) == evidence.maxlen:
-                    dropped_evidence += 1
-                evidence.append(
+                if len(state.evidence) == state.evidence.maxlen:
+                    state.dropped_evidence += 1
+                state.evidence.append(
                     _wrap_tool_output(
                         {
                             "call_id": event.call_id,
@@ -716,9 +697,7 @@ class DeepAgentsProvider(AgentProvider):
             }
             stream_config["callbacks"] = [generation_callback, usage]
             result_text = ""
-            thinking_active = False
-            pending_tool_results: list[tuple[str, str, str, Any, ToolResultEvent, Any]] = []
-            pending_tool_call_chunk: Any | None = None
+            event_formatter = DeepAgentsEventFormatter(mode=self._mode)
             prompt = options.prompt
             if options.history:
                 from langchain_core.messages import (
@@ -771,13 +750,9 @@ class DeepAgentsProvider(AgentProvider):
             input_state = {"messages": [{"role": "user", "content": prompt}]}
 
             def flush_pending_tool_calls() -> list[ProviderEvent]:
-                nonlocal pending_tool_call_chunk
-                if pending_tool_call_chunk is None:
-                    return []
-                events = _tool_call_events(pending_tool_call_chunk)
+                events = event_formatter.flush_tool_calls()
                 for event in events:
                     remember_target(event)
-                pending_tool_call_chunk = None
                 return events
 
             async def stream_graph() -> AsyncGenerator[tuple[str, Any], None]:
@@ -839,84 +814,25 @@ class DeepAgentsProvider(AgentProvider):
                         ):
                             continue
                         # One-shot boundary acknowledgement, never a reusable trust grant.
-                        accepted = data["lightspeed.accepted_tool_results"]
-                        released: list[tuple[str, ToolResultEvent, Any]] = []
-                        remaining = []
-                        for pending in pending_tool_results:
-                            if tool_result_signature(*pending[:4]) in accepted:
-                                released.append((pending[0], pending[4], pending[5]))
-                            else:
-                                remaining.append(pending)
-                        pending_tool_results = remaining
-                        for tool_name, pending_event, artifact in released:
-                            retain_citations(pending_event, artifact)
-                            retain_evidence(tool_name, pending_event)
-                            yield pending_event
+                        for pending in state.release_accepted_results(
+                            data["lightspeed.accepted_tool_results"]
+                        ):
+                            retain_citations(pending.event, pending.artifact)
+                            retain_evidence(pending.tool_name, pending.event)
+                            yield pending.event
                         continue
 
                     msg, _stream_metadata = data
                     if _stream_metadata.get("lc_source") == "summarization":
                         continue
                     if msg.type in ("ai", "AIMessageChunk"):
-                        if pending_tool_results:
+                        if state.pending_tool_results:
                             raise ToolResultSafetyInspectionFailed()
 
-                        include_tool_calls = msg.type != "AIMessageChunk"
-                        if msg.type == "AIMessageChunk":
-                            is_last_chunk = getattr(msg, "chunk_position", None) == "last"
-                            tool_call_chunks = getattr(msg, "tool_call_chunks", []) or []
-                            if tool_call_chunks or (
-                                pending_tool_call_chunk is not None and is_last_chunk
-                            ):
-                                current_tool_call_chunk = type(msg)(
-                                    content="",
-                                    tool_call_chunks=tool_call_chunks,
-                                    chunk_position="last" if is_last_chunk else None,
-                                )
-                                pending_tool_call_chunk = (
-                                    current_tool_call_chunk
-                                    if pending_tool_call_chunk is None
-                                    else pending_tool_call_chunk + current_tool_call_chunk
-                                )
-                            if is_last_chunk:
-                                for event in flush_pending_tool_calls():
-                                    yield event
-                        elif pending_tool_call_chunk is not None:
-                            if getattr(msg, "tool_calls", None):
-                                pending_tool_call_chunk = None
-                            else:
-                                for event in flush_pending_tool_calls():
-                                    yield event
-
-                        events, text_delta = _process_ai_message(
-                            msg,
-                            include_tool_calls=include_tool_calls,
-                        )
+                        events, text_delta = event_formatter.format_ai_message(msg)
                         for provider_event in events:
                             remember_target(provider_event)
-                            if thinking_active and provider_event.type == "text_delta":
-                                if self._mode == "batch":
-                                    yield ContentBlockStopEvent()
-                                thinking_active = False
-                            if self._mode == "batch" or not isinstance(
-                                provider_event, ContentBlockStopEvent
-                            ):
-                                yield provider_event
-                            if provider_event.type == "thinking_delta":
-                                thinking_active = True
-                            elif provider_event.type in (
-                                "content_block_stop",
-                                StreamChunkType.TOOL_CALL,
-                            ):
-                                thinking_active = False
-                        if (
-                            msg.type == "AIMessageChunk"
-                            and getattr(msg, "chunk_position", None) == "last"
-                            and thinking_active
-                        ):
-                            if self._mode == "batch":
-                                yield ContentBlockStopEvent()
-                            thinking_active = False
+                            yield provider_event
                         result_text += text_delta
 
                     elif msg.type in ("tool", "ToolMessageChunk"):
@@ -943,14 +859,12 @@ class DeepAgentsProvider(AgentProvider):
                             retain_evidence(tool_name, tool_result_event)
                             yield tool_result_event
                         else:
-                            pending_tool_results.append(
-                                (
-                                    tool_name,
-                                    result_type,
-                                    call_id,
-                                    msg.content,
-                                    tool_result_event,
-                                    msg.artifact,
+                            state.pending_tool_results.append(
+                                _PendingToolResult(
+                                    signature=signature,
+                                    tool_name=tool_name,
+                                    event=tool_result_event,
+                                    artifact=msg.artifact,
                                 )
                             )
             if stop_requested:
@@ -959,7 +873,7 @@ class DeepAgentsProvider(AgentProvider):
                     chat_model,
                     options=options,
                     partial=generation_callback.last_main_reply_text,
-                    evidence=evidence,
+                    evidence=state.evidence,
                     generation_callback=generation_callback,
                     usage=usage,
                 )
@@ -967,7 +881,7 @@ class DeepAgentsProvider(AgentProvider):
                     yield TextDeltaEvent(text=result_text)
                 recovered = True
             else:
-                if pending_tool_results:
+                if state.pending_tool_results:
                     raise ToolResultSafetyInspectionFailed()
                 for event in flush_pending_tool_calls():
                     yield event
@@ -977,16 +891,20 @@ class DeepAgentsProvider(AgentProvider):
             if not isinstance(exc, GraphRecursionError) or generation_callback is None:
                 raise
             partial = generation_callback.last_main_reply_text
-            if schema_model is None or not (partial or evidence) or pending_tool_results:
+            if (
+                schema_model is None
+                or not (partial or state.evidence)
+                or state.pending_tool_results
+            ):
                 raise
             else:
-                recovery_parts = [partial, *evidence]
-                if dropped_evidence:
+                recovery_parts = [partial, *state.evidence]
+                if state.dropped_evidence:
                     logger.info(
-                        "Step-limit recovery dropped %d older tool results", dropped_evidence
+                        "Step-limit recovery dropped %d older tool results", state.dropped_evidence
                     )
                     recovery_parts.append(
-                        f"The evidence buffer omitted {dropped_evidence} older tool results."
+                        f"The evidence buffer omitted {state.dropped_evidence} older tool results."
                     )
                 try:
                     structured = await _shape_structured_output(
@@ -1029,7 +947,7 @@ class DeepAgentsProvider(AgentProvider):
         summary = summarize_usage(usage, usage.main_calls, self._model_route.model)
         yield ResultEvent(
             text=result_text,
-            referenced_documents=tuple(citations.values()),
+            referenced_documents=tuple(state.citations.values()),
             step_limit_recovered=recovered,
             input_tokens=summary.input_tokens,
             output_tokens=summary.output_tokens,
