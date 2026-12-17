@@ -305,7 +305,13 @@ async def _shape_structured_output(
             "Use native JSON types: booleans for boolean fields, arrays for array fields, "
             "and objects for object fields. "
             "Never serialize an array or object as a string. "
-            "Base the field values only on the agent run output."
+            "Base the field values only on the agent run output. "
+            "Never invent placeholder entries the agent output does not contain. "
+            "When a required object or array has no data in the agent output, "
+            "return it as an empty object or empty array when the schema "
+            "permits it, instead of fabricating entries. "
+            "Never return a list entry whose required fields are empty — "
+            "omit the whole entry instead."
         )
         if recovering:
             shape_content += (
