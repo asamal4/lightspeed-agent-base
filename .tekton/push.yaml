@@ -1,0 +1,134 @@
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: lightspeed-agent-base-push
+  labels:
+    appstudio.openshift.io/application: lightspeed-agent-base
+    appstudio.openshift.io/component: lightspeed-agent-base
+  annotations:
+    build.appstudio.openshift.io/repo: https://github.com/openshift/lightspeed-agent-base?rev={{revision}}
+    build.appstudio.redhat.com/commit_sha: '{{revision}}'
+    build.appstudio.redhat.com/pull_request_number: ''
+    build.appstudio.redhat.com/target_branch: '{{target_branch}}'
+    pipelinesascode.tekton.dev/on-cel-expression: 'event == "push" && target_branch == "main"'
+    pipelinesascode.tekton.dev/cancel-in-progress: "false"
+    pipelinesascode.tekton.dev/max-keep-runs: "3"
+spec:
+  pipelineSpec:
+    tasks:
+      - name: unit-test
+        params:
+          - name: url
+            value: "{{ repo_url }}"
+          - name: revision
+            value: "{{ revision }}"
+          - name: branch
+            value: "{{ target_branch }}"
+          - name: pr-number
+            value: ""
+          - name: job-type
+            value: postsubmit
+        taskSpec:
+          params:
+            - name: url
+            - name: revision
+            - name: branch
+            - name: pr-number
+            - name: job-type
+          volumes:
+            - name: work
+              emptyDir: {}
+          stepTemplate:
+            image: ghcr.io/astral-sh/uv:0.9.30-python3.12-bookworm@sha256:85d4cb1afa769a7338e095b927bee941cf5ec92266c7424b3f6c0f2748567248
+            workingDir: /workspace
+            volumeMounts:
+              - name: work
+                mountPath: /workspace
+            env:
+              - name: HOME
+                value: /tmp/home
+              - name: UV_CACHE_DIR
+                value: /tmp/uv-cache
+          steps:
+            - name: checkout
+              env:
+                - name: SOURCE_URL
+                  value: $(params.url)
+                - name: SOURCE_REVISION
+                  value: $(params.revision)
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                mkdir -p "$HOME"
+                # Public source: no GitHub credentials exposed to the test task.
+                git init -q /workspace/source
+                cd /workspace/source
+                git fetch --quiet --depth=1 "$SOURCE_URL" "$SOURCE_REVISION"
+                git checkout --quiet --detach FETCH_HEAD
+            - name: unit-tests
+              # Do not declare the clone destination as a workingDir: Tekton
+              # precreates working directories before checkout, potentially
+              # leaving source owned by a different user.
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                cd /workspace/source
+                # No Codecov token here: this step runs repository code.
+                uv sync --locked --extra dev
+                make test UV="uv --offline"
+            - name: upload-coverage
+              env:
+                # Only the upload step receives the Codecov token. The upload
+                # soft-fails (codecov problems never block CI).
+                - name: CODECOV_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: ols-codecov-token-lightspeed-agent-base
+                      key: CODECOV_TOKEN
+                - name: JOB_TYPE
+                  value: $(params.job-type)
+                - name: PULL_PULL_SHA
+                  value: $(params.revision)
+                - name: PULL_BASE_SHA
+                  value: $(params.revision)
+                - name: PULL_BASE_REF
+                  value: $(params.branch)
+                - name: PULL_NUMBER
+                  value: $(params.pr-number)
+                - name: REPO_OWNER
+                  value: openshift
+                - name: REPO_NAME
+                  value: lightspeed-agent-base
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                cd /workspace/source
+                bash scripts/codecov.sh tests/test_results/coverage_unit.xml unit
+      - name: verify
+        params:
+          - name: url
+            value: "{{ repo_url }}"
+          - name: revision
+            value: "{{ revision }}"
+        taskSpec:
+          params:
+            - name: url
+            - name: revision
+          steps:
+            - name: check
+              image: ghcr.io/astral-sh/uv:0.9.30-python3.12-bookworm@sha256:85d4cb1afa769a7338e095b927bee941cf5ec92266c7424b3f6c0f2748567248
+              env:
+                - name: SOURCE_URL
+                  value: $(params.url)
+                - name: SOURCE_REVISION
+                  value: $(params.revision)
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                export HOME=/tmp/home UV_CACHE_DIR=/tmp/uv-cache
+                mkdir -p "$HOME"
+                git init -q /tmp/source
+                cd /tmp/source
+                git fetch --quiet --depth=1 "$SOURCE_URL" "$SOURCE_REVISION"
+                git checkout --quiet --detach FETCH_HEAD
+                make verify

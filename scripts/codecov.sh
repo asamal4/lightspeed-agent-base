@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Upload a coverage report to codecov.io from prow CI.
+# Upload a coverage report to codecov.io from Konflux CI.
 #
 # Usage: scripts/codecov.sh <report-file> [flag]
 #
@@ -9,13 +9,15 @@
 #   - "[codecov] CODECOV UPLOAD FAILED ..."     upload was attempted and failed
 #   - "[codecov] upload skipped: <reason>"      upload was not attempted
 #
-# Environment (set by prow):
-#   JOB_TYPE                    presubmit | postsubmit | batch | local
+# Environment (set by the Konflux unit-test task's upload step; local runs
+# leave JOB_TYPE unset and never upload):
+#   JOB_TYPE                    presubmit (PR) | postsubmit (push to main) | local
 #   PULL_NUMBER                 PR number (presubmit only)
 #   PULL_PULL_SHA               PR head commit SHA (presubmit only)
 #   PULL_BASE_SHA / PULL_BASE_REF  base commit SHA and branch
 #   REPO_OWNER / REPO_NAME      repository slug parts
-#   CODECOV_TOKEN               repository upload token (prow secret)
+#   CODECOV_TOKEN               repository upload token (Konflux secret
+#                               ols-codecov-token-lightspeed-agent-base)
 #   ARTIFACT_DIR                writable directory for the upload log
 
 set -o nounset

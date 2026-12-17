@@ -47,12 +47,11 @@ publish-pypi-from-quay: ## Verify a Quay sdist and upload it (OCI_REF=... SDIST_
 
 test: test-unit ## Run unit tests
 
-test-unit: ## Run core unit tests and write coverage and JUnit reports
+test-unit: ## Run core unit tests and write coverage and JUnit reports (no upload)
 	$(UV) run --locked --extra dev python -m pytest tests/unit -v \
 		--cov=lightspeed_agent_core --cov-report term-missing \
 		--cov-report "xml:$(ARTIFACT_DIR)/coverage_unit.xml" \
 		--junit-xml="$(ARTIFACT_DIR)/junit_unit.xml"
-	bash scripts/codecov.sh "$(ARTIFACT_DIR)/coverage_unit.xml" unit
 
 lint: ## Run Ruff lint checks
 	$(UV) run --locked --extra dev ruff check .

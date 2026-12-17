@@ -17,8 +17,9 @@ make format    # Apply formatting and safe lint fixes
 make lock      # Refresh uv.lock after dependency changes
 ```
 
-Codecov uploads run only in supported Prow jobs with repository credentials.
-Local tests do not upload. Never put credentials in code, fixtures, or logs.
+Codecov uploads run only in the Konflux CI unit-test job: the token reaches
+only the dedicated upload step, never the test steps or local runs. Never put
+credentials in code, fixtures, or logs.
 
 ## Code conventions
 
