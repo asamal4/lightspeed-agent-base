@@ -23,7 +23,10 @@ def version_parts(version: str) -> tuple[int, int, int]:
 def latest_pypi_version() -> str:
     """Return the highest stable version with a published PyPI file."""
     with urlopen("https://pypi.org/pypi/lightspeed-agent-base/json", timeout=15) as response:
-        releases = json.load(response)["releases"]
+        payload = json.load(response)
+    releases = payload.get("releases") if isinstance(payload, dict) else None
+    if not isinstance(releases, dict):
+        raise ValueError("PyPI response is missing a releases object")
     stable = []
     for version, files in releases.items():
         if not files:

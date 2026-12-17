@@ -6,7 +6,7 @@ import json
 import shlex
 import sys
 from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -3670,8 +3670,29 @@ async def test_executor_wires_trusted_mcp_tool_to_inspection(
     assert "admin@example.com" not in result_message.content
 
 
+def test_tool_stream_state_releases_only_acknowledged_results_once() -> None:
+    from lightspeed_agent_core.providers.deepagents import _PendingToolResult, _ToolStreamState
+
+    def pending(call_id: str) -> _PendingToolResult:
+        return _PendingToolResult(
+            signature=("tool", "result", call_id, "digest"),
+            tool_name="tool",
+            event=ToolResultEvent(call_id=call_id),
+            artifact=None,
+        )
+
+    first, unmatched, last = map(pending, ("first", "unmatched", "last"))
+    state = _ToolStreamState(pending_tool_results=[first, unmatched, last])
+    accepted = {last.signature, first.signature}
+    assert state.release_accepted_results(accepted) == [first, last]
+    assert state.release_accepted_results(accepted) == []
+    assert state.pending_tool_results == [unmatched]
+    assert not state.evidence
+
+
 @pytest.mark.asyncio
-async def test_executor_stops_after_parallel_inspection_rejects_one_result(tmp_path: Path) -> None:
+@pytest.mark.parametrize("same_round", [True, False], ids=["parallel", "successive"])
+async def test_executor_stops_on_inspection_rejection(tmp_path: Path, *, same_round: bool) -> None:
     import asyncio
 
     from langchain_core.messages import AIMessage
@@ -3681,18 +3702,17 @@ async def test_executor_stops_after_parallel_inspection_rejects_one_result(tmp_p
 
     (tmp_path / "accepted.txt").write_text("accepted sibling content\n")
     (tmp_path / "rejected.txt").write_text("rejected sibling content\n")
-    model, model_inputs = _capturing_fake_chat_model(
-        [
-            AIMessage(
-                content="",
-                tool_calls=[
-                    _read_file_call("accepted", str(tmp_path / "accepted.txt")),
-                    _read_file_call("rejected", str(tmp_path / "rejected.txt")),
-                ],
-            ),
-            AIMessage(content="Unexpected second model turn"),
-        ]
-    )
+    accepted_call = _read_file_call("accepted", str(tmp_path / "accepted.txt"))
+    rejected_call = _read_file_call("rejected", str(tmp_path / "rejected.txt"))
+    turns = [
+        AIMessage(
+            content="", tool_calls=[accepted_call, rejected_call] if same_round else [accepted_call]
+        )
+    ]
+    if not same_round:
+        turns.append(AIMessage(content="", tool_calls=[rejected_call]))
+    turns.append(AIMessage(content="Unexpected model turn after rejection"))
+    model, model_inputs = _capturing_fake_chat_model(turns)
     accepted = asyncio.Event()
     inspected: list[str] = []
 
@@ -3736,8 +3756,18 @@ async def test_executor_stops_after_parallel_inspection_rejects_one_result(tmp_p
         "accepted",
         "rejected",
     }
-    assert not any(isinstance(event, (ToolResultEvent, ResultEvent)) for event in events)
-    assert len(model_inputs) == 1
+    results = [event for event in events if isinstance(event, ToolResultEvent)]
+    assert [event.call_id for event in results] == ([] if same_round else ["accepted"])
+    if not same_round:
+        assert "accepted sibling content" in results[0].output
+        rejected_call_index = next(
+            index
+            for index, event in enumerate(events)
+            if isinstance(event, ToolCallEvent) and event.call_id == "rejected"
+        )
+        assert events.index(results[0]) < rejected_call_index
+    assert not any(isinstance(event, ResultEvent) for event in events)
+    assert len(model_inputs) == (1 if same_round else 2)
     finalize.assert_not_called()
 
 
@@ -3913,7 +3943,13 @@ async def test_executor_returns_compacted_prior_history(
             assert not events
             return
         if streaming:
-            events = [event async for event in executor.streaming_query(request=request)]
+            async with aclosing(executor.streaming_query(request=request)) as stream:
+                if compaction == "proactive":
+                    first = await anext(stream)
+                    assert isinstance(first, HistoryCompressionStartEvent)
+                    assert not inputs, "Compaction start must be visible before the summary call"
+                    events.append(first)
+                events.extend([event async for event in stream])
             result = events[-1]
         else:
             result = await executor.batch_query(request=request, on_event=events.append)
@@ -3973,7 +4009,16 @@ async def test_batch_mode_rejects_conversation_history() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "choice",
-    ["continue", "repeat", "stop", "timeout", "disconnect", "stop_pending", "timeout_pending"],
+    [
+        "continue",
+        "repeat",
+        "stop",
+        "timeout",
+        "disconnect",
+        "stop_pending",
+        "timeout_pending",
+        "disconnect_pending",
+    ],
 )
 async def test_executor_checkpoint_resumes_without_replaying_tool(
     tmp_path: Path, choice: str
@@ -4085,6 +4130,8 @@ async def test_executor_checkpoint_resumes_without_replaying_tool(
     if choice == "disconnect":
         assert len(inputs) == 1
         assert not terminal
+        if pending_inspection:
+            assert not any(isinstance(event, ToolResultEvent) for event in events)
         return
 
     assert len(inputs) == tool_rounds + 1
@@ -4109,3 +4156,49 @@ async def test_executor_checkpoint_resumes_without_replaying_tool(
         assert terminal[0].input_tokens == 110
         assert terminal[0].output_tokens == 5
         assert terminal[0].peak_input_tokens == 10
+
+
+@pytest.mark.asyncio
+async def test_query_cancellation_does_not_flush_partial_tool_call() -> None:
+    """Cancellation closes the graph without publishing its buffered tool call."""
+    import asyncio
+
+    from langchain_core.messages import AIMessageChunk
+
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+    events: list[Any] = []
+
+    async def stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
+        try:
+            yield (
+                AIMessageChunk(
+                    content="Working",
+                    tool_call_chunks=[{"name": "lookup", "args": "{", "id": "pending", "index": 0}],
+                ),
+                {"langgraph_node": "agent"},
+            )
+            waiting.set()
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    async def consume(provider: Any) -> None:
+        async for event in provider.query(_base_options()):
+            events.append(event)
+
+    agent = MagicMock(astream=stream)
+    with _deepagents_provider(MagicMock(return_value=agent), MagicMock()) as provider:
+        task = asyncio.create_task(consume(provider))
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    assert closed.is_set()
+    assert any(isinstance(event, TextDeltaEvent) and event.text == "Working" for event in events)
+    assert not any(
+        isinstance(event, (ToolCallEvent, ToolResultEvent, ResultEvent)) for event in events
+    )

@@ -347,15 +347,16 @@ class TestGenAiChoiceEvents:
     def test_streamed_reasoning_chunks_emit_one_choice_event(self, span_exporter) -> None:
         from langchain_core.messages import AIMessageChunk
 
-        from lightspeed_agent_core.providers.deepagents import _process_ai_message
+        from lightspeed_agent_core.providers.deepagents_events import DeepAgentsEventFormatter
 
+        formatter = DeepAgentsEventFormatter(mode="chat")
         al = _make_logger(capture_content=True)
         tracer = trace.get_tracer("test")
         with tracer.start_as_current_span("chat test") as span:
             al.set_parent_context(trace.set_span_in_context(span))
             for word in ("The", " root", " cause"):
                 chunk = AIMessageChunk(content=[{"type": "reasoning", "reasoning": word}])
-                events, *_ = _process_ai_message(chunk, include_tool_calls=False)
+                events, _ = formatter.format_ai_message(chunk)
                 for event in events:
                     al.process_event(event)
             al.complete(input_tokens=0, output_tokens=0, span=span)
