@@ -53,7 +53,7 @@ class AgentExecutor:
         filesystem: DeepAgentsFilesystemPolicy,
         model_family: ResolvedModelFamily | None = None,
         model_route: ResolvedModelRoute | None = None,
-        max_input_tokens: int | None = None,
+        context_window: int | None = None,
         max_output_tokens: int | None = None,
         tool_output_redaction_enabled: bool = True,
         chat_config: ChatExecutionConfig | None = None,
@@ -82,11 +82,16 @@ class AgentExecutor:
             )
 
         for name, limit in (
-            ("max_input_tokens", max_input_tokens),
+            ("context_window", context_window),
             ("max_output_tokens", max_output_tokens),
         ):
             if limit is not None and (type(limit) is not int or limit <= 0):
                 raise ValueError(f"{name} must be a positive integer")
+        max_input_tokens: int | None = None
+        if context_window is not None:
+            if max_output_tokens is not None and max_output_tokens >= context_window:
+                raise ValueError("max_output_tokens must be less than context_window")
+            max_input_tokens = context_window - (max_output_tokens or 0)
         if max_output_tokens is not None:
             model_route = replace(
                 model_route,
