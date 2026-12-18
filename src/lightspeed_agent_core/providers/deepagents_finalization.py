@@ -6,6 +6,7 @@ import inspect
 import json
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast
 
 if TYPE_CHECKING:
@@ -281,7 +282,10 @@ async def _shape_structured_output(
             # JSON syntax alone is insufficient; invalid data falls through to shaping.
             pass
 
-    format_model = model_route.create_model(model_route.model_parameters, None)
+    parameters = model_route.model_parameters
+    if parameters.temperature is not None:
+        parameters = replace(parameters, temperature=None)
+    format_model = model_route.create_model(parameters, None)
     try:
         # Prepare the schema for this provider without changing local validation rules.
         if prepared_schema is not None:

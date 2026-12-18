@@ -931,6 +931,7 @@ async def test_classifier_model_creation_failure_closes_main_model_and_fails_clo
     main_model.__dict__["_async_client"] = async_client
     create_model = Mock(side_effect=[main_model, RuntimeError("classifier model creation failed")])
     route = make_model_route(create_model, model="route-selected-model")
+    route = replace(route, model_parameters=replace(route.model_parameters, temperature=0.0))
 
     with _patch_sys_modules(_mock_deepagents_modules(MagicMock(), MagicMock())):
         provider = mod.DeepAgentsProvider(
@@ -943,8 +944,50 @@ async def test_classifier_model_creation_failure_closes_main_model_and_fails_clo
             )
 
     assert create_model.call_count == 2
+    assert create_model.call_args_list[0].args[0].temperature == 0.0
+    assert create_model.call_args_list[1].args[0].temperature is None
     sync_client.close.assert_called_once_with()
     async_client.aclose.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_summarization_uses_model_without_temperature_and_closes_it() -> None:
+    from lightspeed_agent_core.providers import deepagents as mod
+
+    main_model, summary_model = MagicMock(), MagicMock()
+    main_model.profile = {"max_input_tokens": 8192}
+    summary_model.profile = {"max_input_tokens": 8192, "tool_calling": True}
+    summary_client = Mock(spec=["close"])
+    summary_model.__dict__["_client"] = summary_client
+    create_model = Mock(side_effect=[main_model, summary_model])
+    route = make_model_route(create_model, model="route-selected-model")
+    parameters = replace(route.model_parameters, temperature=0.0, max_output_tokens=512)
+    route = replace(route, model_parameters=parameters)
+    modules = _mock_deepagents_modules(MagicMock(), MagicMock())
+    summarize = modules[
+        "lightspeed_agent_core.inspection.summarization"
+    ].create_tool_data_summarization_middleware
+    summarize.side_effect = RuntimeError("stop after capturing summary model")
+    reasoning = {"effort": "low"}
+
+    with _patch_sys_modules(modules):
+        provider = mod.DeepAgentsProvider(
+            model_route=route,
+            mode="batch",
+            filesystem=TEST_FILESYSTEM,
+            max_input_tokens=4096,
+        )
+        with pytest.raises(RuntimeError, match="stop after capturing summary model"):
+            await _collect_events(
+                provider,
+                _base_options(tool_output_inspection_enabled=False, reasoning_config=reasoning),
+            )
+
+    assert create_model.call_args_list[0].args == (parameters, reasoning)
+    assert create_model.call_args_list[1].args == (replace(parameters, temperature=None), reasoning)
+    assert summarize.call_args.args[0] is summary_model
+    assert summary_model.profile == {"max_input_tokens": 4096, "tool_calling": True}
+    summary_client.close.assert_called_once_with()
 
 
 class TestJsonSchemaToPydantic:
@@ -1622,9 +1665,14 @@ async def test_step_limit_finalizer_validates_without_retry(valid: bool) -> None
     model = MagicMock()
     model.with_structured_output.return_value = bound
 
+    create_model = Mock(return_value=model)
+    route = make_model_route(create_model)
+    parameters = replace(route.model_parameters, temperature=0.0, max_output_tokens=512)
+    route = replace(route, model_parameters=parameters)
+
     async def finalize() -> Any:
         return await _shape_structured_output(
-            make_model_route(Mock(return_value=model)),
+            route,
             {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
             "system",
             "task",
@@ -1638,6 +1686,7 @@ async def test_step_limit_finalizer_validates_without_retry(valid: bool) -> None
     else:
         with pytest.raises(ValueError, match="does not match configured schema"):
             await finalize()
+    create_model.assert_called_once_with(replace(parameters, temperature=None), None)
     bound.ainvoke.assert_awaited_once()
 
 

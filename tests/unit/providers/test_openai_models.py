@@ -242,6 +242,27 @@ def test_openai_model_omits_reasoning_settings_when_unconfigured(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("temperature", [None, 0.0, 0.7])
+async def test_responses_temperature_reaches_wire_even_with_reasoning(
+    captured_openai_requests: tuple[list[httpx.Request], httpx.Client, httpx.AsyncClient],
+    temperature: float | None,
+) -> None:
+    from lightspeed_agent_core.providers.models.openai import create_native_openai_model
+
+    model = create_native_openai_model(
+        ModelParameters(model="gpt-5", api_key="resolved-openai-key", temperature=temperature),
+        {"effort": "high"},
+    )
+    await model.ainvoke("capture this request")
+    body = json.loads(captured_openai_requests[0][0].content)
+    assert body["reasoning"] == {"effort": "high"}
+    if temperature is None:
+        assert "temperature" not in body
+    else:
+        assert body["temperature"] == temperature
+
+
+@pytest.mark.asyncio
 async def test_openai_model_sends_responses_request_with_configured_settings(
     captured_openai_requests: tuple[list[httpx.Request], httpx.Client, httpx.AsyncClient],
     monkeypatch: pytest.MonkeyPatch,
@@ -1271,6 +1292,7 @@ async def test_compatible_openai_model_forwards_unsupported_reasoning_in_body(
     model = create_openai_compatible_model(
         ModelParameters(
             model="served-model",
+            temperature=0.0,
             base_url="https://vllm.example.test/v1",
             api_key="resolved-compatible-key",
         ),
@@ -1281,6 +1303,7 @@ async def test_compatible_openai_model_forwards_unsupported_reasoning_in_body(
 
     body = json.loads(captured_openai_requests[0][0].content)
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["temperature"] == 0.0
     assert "reasoning" not in body
 
 

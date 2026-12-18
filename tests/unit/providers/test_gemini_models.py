@@ -81,8 +81,12 @@ def test_vertex_gemini_model_leaves_adc_to_sdk_without_impersonation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", ["STOP", "MAX_TOKENS"])
 @pytest.mark.parametrize("max_output_tokens", [None, 4096], ids=["sdk-default", "explicit-limit"])
+@pytest.mark.parametrize("temperature", [None, 0.0])
 async def test_classifier_output_budget_reaches_gemini_http_request(
-    monkeypatch: pytest.MonkeyPatch, max_output_tokens: int | None, finish_reason: str
+    monkeypatch: pytest.MonkeyPatch,
+    max_output_tokens: int | None,
+    finish_reason: str,
+    temperature: float | None,
 ) -> None:
     from lightspeed_agent_core.inspection.client import LangChainClassifierClient
     from lightspeed_agent_core.inspection.errors import ClassifierResponseError
@@ -133,6 +137,7 @@ async def test_classifier_output_budget_reaches_gemini_http_request(
                 provider=VertexProviderParameters(project="test-project", region="us-central1"),
                 credentials=VertexCredentialSource(Path("/unused/credentials.json")),
                 max_output_tokens=max_output_tokens,
+                temperature=temperature,
             )
         )
         # Replace only the HTTP transport, retaining SDK auth and serialization.
@@ -162,6 +167,9 @@ async def test_classifier_output_budget_reaches_gemini_http_request(
 
     assert len(requests) == 1
     body = json.loads(requests[0].content)
+    generation = body.get("generationConfig", {})
+    # An unset Base field preserves the installed Gemini integration default.
+    assert generation["temperature"] == (0.7 if temperature is None else temperature)
     assert body.get("generationConfig", {}).get("maxOutputTokens") == (
         None if max_output_tokens is None else 4096
     )

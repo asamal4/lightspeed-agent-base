@@ -449,11 +449,13 @@ async def test_vertex_requests_preserve_api_version_and_explicit_paths(
 @pytest.mark.parametrize("hosting", ["direct", "bedrock", "vertex"])
 @pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens"])
 @pytest.mark.parametrize("max_output_tokens", [None, 4096], ids=["sdk-default", "explicit-limit"])
+@pytest.mark.parametrize("temperature", [None, 0.0])
 async def test_classifier_output_budget_reaches_anthropic_http_request(
     monkeypatch: pytest.MonkeyPatch,
     hosting: str,
     max_output_tokens: int | None,
     stop_reason: str,
+    temperature: float | None,
 ) -> None:
     from lightspeed_agent_core.inspection.client import LangChainClassifierClient
     from lightspeed_agent_core.inspection.errors import ClassifierResponseError
@@ -499,6 +501,7 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
                         model="claude-sonnet-4-6",
                         credentials=AnthropicCredentialSource(api_key="test-api-key"),
                         max_output_tokens=max_output_tokens,
+                        temperature=temperature,
                     )
                 )
             elif hosting == "bedrock":
@@ -511,6 +514,7 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
                             secret_access_key="test-secret-key",  # noqa: S106 - test credential
                         ),
                         max_output_tokens=max_output_tokens,
+                        temperature=temperature,
                     )
                 )
             else:
@@ -522,6 +526,7 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
                         ),
                         credentials=VertexCredentialSource(Path("/unused/credentials.json")),
                         max_output_tokens=max_output_tokens,
+                        temperature=temperature,
                     )
                 )
                 model.async_client.access_token = "test-token"  # noqa: S105 - offline SDK credential
@@ -544,6 +549,8 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
                 assert (await call).injection_detected is False
     assert len(requests) == 1
     body = json.loads(requests[0].content)
+    assert body.get("temperature") == temperature
+    assert ("temperature" in body) == (temperature is not None)
     if max_output_tokens is None:
         assert body["max_tokens"] > 1024  # Keep the SDK's model-profile default.
     else:
@@ -925,6 +932,7 @@ def _anthropic_family_for(
     return SimpleNamespace(
         name="anthropic",
         hosting=hosting,
+        temperature=None,
         model=params.model,
         base_url=params.base_url,
         provider=params.provider,
