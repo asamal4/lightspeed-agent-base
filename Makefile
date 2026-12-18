@@ -33,16 +33,39 @@ publish-pypi: ## Upload a verified sdist to PyPI (SDIST=/path/to/file.tar.gz)
 
 publish-pypi-from-quay: export RELEASE_OCI_REF = $(OCI_REF)
 publish-pypi-from-quay: export RELEASE_SDIST_SHA256 = $(SDIST_SHA256)
-publish-pypi-from-quay: ## Verify a Quay sdist and upload it (OCI_REF=... SDIST_SHA256=...)
+publish-pypi-from-quay: export RELEASE_DRY_RUN = $(DRY_RUN)
+publish-pypi-from-quay: ## Verify and publish a Konflux sdist (defaults to the latest release on upstream main; DRY_RUN=1 previews)
 	@set -eu; \
+	expected_archive=; \
+	if [ -z "$$RELEASE_OCI_REF$$RELEASE_SDIST_SHA256" ]; then \
+	  metadata=$$($(UV) run --locked python scripts/resolve-release.py); \
+	  run_ref=$$(printf '%s\n' "$$metadata" | head -n 1); \
+	  expected_archive=$$(printf '%s\n' "$$metadata" | tail -n 1); \
+	  digest=$$(oras resolve "$$run_ref"); \
+	  RELEASE_OCI_REF="$${run_ref%:*}@$$digest"; \
+	fi; \
 	printf '%s\n' "$$RELEASE_OCI_REF" | grep -Eq '^quay\.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$$' || { echo 'Expected OCI_REF=quay.io/<repository>@sha256:<digest>' >&2; exit 2; }; \
-	printf '%s\n' "$$RELEASE_SDIST_SHA256" | grep -Eq '^[a-f0-9]{64}$$' || { echo 'Expected SDIST_SHA256=<tested sdist SHA-256>' >&2; exit 2; }; \
+	if [ -z "$$expected_archive" ]; then printf '%s\n' "$$RELEASE_SDIST_SHA256" | grep -Eq '^[a-f0-9]{64}$$' || { echo 'Expected SDIST_SHA256=<tested sdist SHA-256>' >&2; exit 2; };  fi; \
 	dir=$$(mktemp -d); \
 	trap 'rm -rf "$$dir"' EXIT; \
 	oras pull -o "$$dir" "$$RELEASE_OCI_REF"; \
 	set -- "$$dir"/*.tar.gz; \
 	[ "$$#" -eq 1 ] && [ -f "$$1" ] || { echo 'Expected exactly one sdist in the Quay artifact' >&2; exit 1; }; \
-	printf '%s  %s\n' "$$RELEASE_SDIST_SHA256" "$$1" | shasum -a 256 -c -; \
+	if [ -n "$$expected_archive" ]; then \
+	  [ "$${1##*/}" = "$$expected_archive" ] || { echo "Expected $$expected_archive" >&2; exit 2; }; \
+	  RELEASE_SDIST_SHA256=$$(shasum -a 256 "$$1" | cut -d ' ' -f 1); \
+	else \
+	  printf '%s  %s\n' "$$RELEASE_SDIST_SHA256" "$$1" | shasum -a 256 -c -; \
+	fi; \
+	$(UV) run --locked python scripts/check-release-sdist.py --metadata-only "$$1"; \
+	size=$$(wc -c < "$$1" | tr -d '[:space:]'); \
+	printf 'Archive: %s (%s bytes)\nOCI_REF=%s\nSDIST_SHA256=%s\n' "$${1##*/}" "$$size" "$$RELEASE_OCI_REF" "$$RELEASE_SDIST_SHA256"; \
+	if [ "$$RELEASE_DRY_RUN" = 1 ]; then \
+	  echo 'Dry run: nothing uploaded. Rerun without DRY_RUN to review and confirm the upload.'; exit 0; \
+	fi; \
+	[ -t 0 ] || { echo 'Publishing requires interactive confirmation' >&2; exit 2; }; \
+	printf 'Upload this exact archive to PyPI? Type yes to confirm: '; \
+	if ! read -r answer || [ "$$answer" != yes ]; then echo 'Upload cancelled.'; exit 1; fi; \
 	$(MAKE) publish-pypi SDIST="$$1"
 
 test: test-unit ## Run unit tests
