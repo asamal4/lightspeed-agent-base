@@ -42,3 +42,16 @@ separate from reasoning and never changes API selection.
 Choose a value supported by your backend and model. Some provider integrations
 may warn and omit temperature for fixed-sampling models. A backend may also
 ignore the value or reject the request; rejections propagate as provider errors.
+
+### Outbound LLM proxy
+
+Pass `ProxyRouting` as `ResolvedModelFamily.proxy_routing` to configure an
+explicit forward proxy for model requests. If `proxy_url` is missing or blank,
+Base ignores `proxy_ca_cert_path` and leaves HTTPX behavior unchanged. An optional
+`proxy_ca_cert_path` applies only to the HTTPS proxy connection, not to the LLM
+endpoint's TLS trust.
+
+For proxy regression coverage, run the Gemini unit tests with `openssl` on
+`PATH`. The loopback HTTPS CONNECT and CA-isolation test skips without it; a
+skip does not verify those behaviors. Required CI coverage should run this test
+without skipping it.

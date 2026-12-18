@@ -16,6 +16,7 @@ from lightspeed_agent_core.providers.model_config import with_explicit_request_f
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
 
+    from lightspeed_agent_core.connectivity.tls import ProxyRouting
     from lightspeed_agent_core.providers.model_config import ModelParameters
 
 
@@ -23,10 +24,14 @@ def _tls_model_class(
     model_class: Any,
     client_class: Any,
     async_client_class: Any,
+    *,
+    proxy_routing: ProxyRouting | None,
     **client_kwargs: Any,
 ) -> type[BaseChatModel]:
     """Wrap lazy native clients with shared TLS-configured HTTP clients."""
     from lightspeed_agent_core.connectivity.tls import create_async_http_client, create_http_client
+
+    proxy_options = proxy_routing.httpx_options() if proxy_routing else {}
 
     class TLSChatModel(model_class):  # type: ignore[misc]  # Dynamic optional SDK base class.
         @cached_property
@@ -34,7 +39,7 @@ def _tls_model_class(
             return client_class(
                 **self._client_params,
                 **client_kwargs,
-                http_client=create_http_client(),
+                http_client=create_http_client(**proxy_options),
             )
 
         @cached_property
@@ -42,7 +47,7 @@ def _tls_model_class(
             return async_client_class(
                 **self._client_params,
                 **client_kwargs,
-                http_client=create_async_http_client(),
+                http_client=create_async_http_client(**proxy_options),
             )
 
     return cast("type[BaseChatModel]", TLSChatModel)
@@ -58,7 +63,9 @@ def create_direct_model(
 
     from lightspeed_agent_core.providers.model_config import AnthropicCredentialSource
 
-    model_class = _tls_model_class(ChatAnthropic, Anthropic, AsyncAnthropic)
+    model_class = _tls_model_class(
+        ChatAnthropic, Anthropic, AsyncAnthropic, proxy_routing=parameters.proxy_routing
+    )
     credential_source = cast(AnthropicCredentialSource, parameters.credentials)
     kwargs: dict[str, Any] = {
         "model": parameters.model,
@@ -131,6 +138,7 @@ def create_bedrock_model(
         ChatAnthropicBedrock,
         client_class,
         async_client_class,
+        proxy_routing=parameters.proxy_routing,
         **client_kwargs,
     )
     kwargs: dict[str, Any] = {
@@ -230,12 +238,13 @@ def create_vertex_model(
     provider = cast(VertexProviderParameters, parameters.provider)
     credential_source = cast(VertexCredentialSource, parameters.credentials)
     credentials = create_vertex_credentials(credential_source)
+    proxy_options = parameters.proxy_routing.httpx_options() if parameters.proxy_routing else {}
     kwargs: dict[str, Any] = {
         "model_name": parameters.model,
         "project": provider.project,
         "location": provider.region,
-        "http_client": create_http_client(),
-        "async_http_client": create_async_http_client(),
+        "http_client": create_http_client(**proxy_options),
+        "async_http_client": create_async_http_client(**proxy_options),
     }
     kwargs["credentials"] = credentials
     if parameters.temperature is not None:

@@ -242,6 +242,35 @@ def test_openai_model_omits_reasoning_settings_when_unconfigured(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("base_url", ["https://api.openai.com/v1", "https://vllm.test/v1"])
+async def test_openai_route_configures_sync_and_async_proxy(base_url: str) -> None:
+    from lightspeed_agent_core.providers.deepagents_finalization import _close_model_clients
+    from lightspeed_agent_core.providers.model_config import ResolvedModelFamily
+    from lightspeed_agent_core.providers.model_router import resolve_model_route
+
+    routing = tls.ProxyRouting(proxy_url="http://proxy.test:3128")
+    route = resolve_model_route(
+        model_family=ResolvedModelFamily(
+            name="openai",
+            hosting="openai",
+            expected_envs=(),
+            model="served-model",
+            base_url=base_url,
+            api_key="test-key",
+            proxy_routing=routing,
+        )
+    )
+    model: Any = route.create_model(route.model_parameters, None)
+    try:
+        for client in (model.root_client._client, model.root_async_client._client):
+            transport = client._transport_for_url(httpx.URL(base_url))
+            assert transport._pool._proxy_url.host == b"proxy.test"
+            assert transport._pool._proxy_url.port == 3128
+    finally:
+        await _close_model_clients(model)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("temperature", [None, 0.0, 0.7])
 async def test_responses_temperature_reaches_wire_even_with_reasoning(
     captured_openai_requests: tuple[list[httpx.Request], httpx.Client, httpx.AsyncClient],

@@ -217,6 +217,7 @@ def create_mantle_openai_model(
         if responses
         else _chat_completions_reasoning_kwargs(reasoning_config)
     )
+    proxy_options = parameters.proxy_routing.httpx_options() if parameters.proxy_routing else {}
     return ChatOpenAI(
         model=parameters.model,
         api_key="unused" if auth is not None else parameters.api_key,  # type: ignore[arg-type]
@@ -224,8 +225,8 @@ def create_mantle_openai_model(
         use_responses_api=responses,
         output_version="responses/v1" if responses else "v1",
         max_completion_tokens=parameters.max_output_tokens,
-        http_client=create_http_client(auth=auth),
-        http_async_client=create_async_http_client(auth=auth),
+        http_client=create_http_client(auth=auth, **proxy_options),
+        http_async_client=create_async_http_client(auth=auth, **proxy_options),
         **with_explicit_request_fields(reasoning, temperature=parameters.temperature),
     )
 
@@ -342,6 +343,7 @@ def create_azure_model(
     provider = cast("AzureProviderParameters", parameters.provider)
     auth = create_azure_credentials(cast("AzureCredentialSource", parameters.credentials))
     responses = azure_api_version_supports_responses(provider.api_version)
+    proxy_options = parameters.proxy_routing.httpx_options() if parameters.proxy_routing else {}
     kwargs: dict[str, Any] = {
         "model": parameters.model,
         "azure_deployment": parameters.model,
@@ -354,8 +356,10 @@ def create_azure_model(
         "openai_api_type": "azure",
         "use_responses_api": responses,
         "output_version": "responses/v1" if responses else "v1",
-        "http_client": create_http_client() if auth.token_provider is None else None,
-        "http_async_client": create_async_http_client(),
+        "http_client": create_http_client(**proxy_options)
+        if auth.token_provider is None or proxy_options
+        else None,
+        "http_async_client": create_async_http_client(**proxy_options),
     }
     if parameters.max_output_tokens is not None:
         kwargs["max_tokens"] = parameters.max_output_tokens
@@ -472,6 +476,7 @@ def _create_openai_model(
     """Construct from prepared SDK options using resolved credentials and shared TLS."""
     from lightspeed_agent_core.connectivity.tls import create_async_http_client, create_http_client
 
+    proxy_options = parameters.proxy_routing.httpx_options() if parameters.proxy_routing else {}
     kwargs: dict[str, Any] = {
         "model": parameters.model,
         # Readiness validates presence; an explicit empty value prevents SDK env fallback.
@@ -479,8 +484,8 @@ def _create_openai_model(
         "base_url": parameters.base_url or "https://api.openai.com/v1",
         "use_responses_api": use_responses_api,
         "output_version": "responses/v1" if use_responses_api else "v1",
-        "http_client": create_http_client(),
-        "http_async_client": create_async_http_client(),
+        "http_client": create_http_client(**proxy_options),
+        "http_async_client": create_async_http_client(**proxy_options),
     }
     if parameters.max_output_tokens is not None:
         kwargs["max_tokens"] = parameters.max_output_tokens

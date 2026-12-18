@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -66,6 +67,19 @@ class AgentExecutor:
             model_route = resolve_model_route(model_family=model_family)
         elif model_family is not None:
             raise ValueError("Provide either model_family or model_route, not both")
+
+        parameters = model_route.model_parameters
+        proxy = parameters.proxy_routing
+        if proxy is not None:
+            url = (proxy.proxy_url or "").strip()
+            if not url:
+                logging.getLogger(__name__).warning("Ignoring proxy configuration without a URL")
+            model_route = replace(
+                model_route,
+                model_parameters=replace(
+                    parameters, proxy_routing=replace(proxy, proxy_url=url) if url else None
+                ),
+            )
 
         for name, limit in (
             ("max_input_tokens", max_input_tokens),

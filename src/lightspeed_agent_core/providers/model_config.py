@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+from lightspeed_agent_core.connectivity.tls import ProxyRouting
+
 
 def with_explicit_request_fields(options: dict[str, Any], **fields: Any) -> dict[str, Any]:
     """Merge explicitly configured fields into the SDK's request body."""
@@ -104,6 +106,7 @@ class ModelParameters:
     api_key: str | None = dataclasses.field(default=None, repr=False)
     max_output_tokens: int | None = None
     temperature: float | None = None
+    proxy_routing: ProxyRouting | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -122,6 +125,7 @@ class ResolvedModelFamily:
     credentials: CredentialSource | None = dataclasses.field(default=None, repr=False)
     api_key: str | None = dataclasses.field(default=None, repr=False)
     temperature: float | None = None
+    proxy_routing: ProxyRouting | None = None
 
 
 def _is_native_openai_endpoint(base_url: str | None) -> bool:

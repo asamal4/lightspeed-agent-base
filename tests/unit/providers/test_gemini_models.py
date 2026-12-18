@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shutil
 import ssl
+import subprocess
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 import httpx
@@ -14,6 +19,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 from lightspeed_agent_core.connectivity import tls
 from lightspeed_agent_core.providers import cloud_credentials
+from lightspeed_agent_core.providers.deepagents_finalization import _close_model_clients
 from lightspeed_agent_core.providers.model_config import (
     VertexCredentialSource,
     VertexProviderParameters,
@@ -58,6 +64,102 @@ def test_vertex_gemini_model_uses_impersonated_credentials_and_tls(
     assert http_options.async_client_args == {"verify": ssl_context}
 
 
+@pytest.mark.asyncio
+async def test_vertex_gemini_proxy_uses_httpx_for_both_transports(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    credentials = AnonymousCredentials()
+    credentials.token = "test-token"  # noqa: S105 - synthetic token, never sent to an origin.
+    monkeypatch.setattr(cloud_credentials, "create_vertex_credentials", lambda _source: credentials)
+    cert, key = tmp_path / "proxy.pem", tmp_path / "proxy.key"
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("openssl is required to generate the local TLS certificate")
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.load_cert_chain(cert, key)
+    # Deliberately use the proxy certificate again at the origin. It must not
+    # become trusted there just because it was explicitly trusted at the proxy.
+    monkeypatch.setattr(tls, "get_ssl_context", lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    connect_targets: list[str] = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self) -> None:
+            connect_targets.append(self.path)
+            self.send_response_only(200)
+            self.end_headers()
+            # Run the origin TLS handshake inside the established proxy TLS tunnel.
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            origin = server_tls.wrap_bio(incoming, outgoing, server_side=True)
+            self.connection.settimeout(5)
+            while True:
+                try:
+                    origin.do_handshake()
+                    return
+                except ssl.SSLWantReadError:
+                    if outgoing.pending:
+                        self.connection.sendall(outgoing.read())
+                    data = self.connection.recv(65536)
+                    if not data:
+                        return
+                    incoming.write(data)
+                except ssl.SSLError:
+                    return
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+        server.socket = server_tls.wrap_socket(server.socket, server_side=True)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            model: Any = create_vertex_gemini_model(
+                ModelParameters(
+                    model="gemini-2.5-flash",
+                    base_url="https://localhost:4443",
+                    provider=VertexProviderParameters(project="test-project", region="us-central1"),
+                    credentials=VertexCredentialSource(Path("/unused/credentials.json")),
+                    proxy_routing=tls.ProxyRouting(
+                        proxy_url=f"https://localhost:{server.server_port}", proxy_ca_cert_path=cert
+                    ),
+                )
+            )
+            try:
+                with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                    model.invoke("hello", max_retries=1)
+                assert connect_targets == ["localhost:4443"]
+                with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                    await model.ainvoke("hello", max_retries=1)
+                assert connect_targets == ["localhost:4443"] * 2
+            finally:
+                client = model.client._api_client
+                await _close_model_clients(model)
+                assert client._httpx_client.is_closed
+                assert client._async_httpx_client.is_closed
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def test_vertex_gemini_model_leaves_adc_to_sdk_without_impersonation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -93,7 +195,7 @@ async def test_classifier_output_budget_reaches_gemini_http_request(
     from lightspeed_agent_core.inspection.models import ClassifierRequest
 
     credentials = AnonymousCredentials()
-    credentials.token = "test-token"  # noqa: S105 - offline SDK credential
+    credentials.token = "test-token"  # noqa: S105 - synthetic token, never sent to an origin.  # noqa: S105 - offline SDK credential
     monkeypatch.setattr(cloud_credentials, "create_vertex_credentials", lambda _source: credentials)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)

@@ -28,6 +28,21 @@ def test_httpx_factories_use_shared_ssl_context(monkeypatch: pytest.MonkeyPatch)
         asyncio.run(awaitable)
 
 
+@pytest.mark.parametrize("url", ["http://proxy.test:3128", "https://proxy.test:3129"])
+def test_proxy_routing_uses_separate_ca_only_for_https(monkeypatch, tmp_path, url):
+    ca_path = tmp_path / "proxy-ca.pem"
+    proxy_context = ssl.create_default_context()
+    create_context = Mock(return_value=proxy_context)
+    monkeypatch.setattr(tls.ssl, "create_default_context", create_context)
+    options = tls.ProxyRouting(proxy_url=url, proxy_ca_cert_path=ca_path).httpx_options()
+    assert str(options["proxy"].url) == url
+    if url.startswith("https://"):
+        create_context.assert_called_once_with(cafile=str(ca_path))
+        assert options["proxy"].ssl_context is proxy_context
+    else:
+        create_context.assert_not_called()
+
+
 def test_create_ssl_context_applies_tls13_ciphersuites_when_supported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
