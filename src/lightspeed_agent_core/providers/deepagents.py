@@ -14,7 +14,7 @@ import uuid
 from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -309,6 +309,7 @@ class DeepAgentsProvider(AgentProvider):
             raise ToolResultSafetyInspectionFailed() from exc
 
         classifier_model: Any | None = None
+        summary_model: Any | None = None
         inspector_callback: Any | None = None
         generation_callback: Any | None = None
 
@@ -415,7 +416,7 @@ class DeepAgentsProvider(AgentProvider):
                         "bedrock/anthropic",
                     }
                     classifier_model = self._model_route.create_model(
-                        self._model_route.model_parameters, None
+                        replace(self._model_route.model_parameters, temperature=None), None
                     )
                     # nostream hides graph events, not SDK transport streaming.
                     classifier_model.disable_streaming = True
@@ -509,13 +510,24 @@ class DeepAgentsProvider(AgentProvider):
                 trusted_tool_names=trusted_tool_names,
             )
             compacted_history = options.history if self._mode == "chat" else None
+            if self._model_route.model_parameters.temperature is not None:
+                summary_model = self._model_route.create_model(
+                    replace(self._model_route.model_parameters, temperature=None),
+                    options.reasoning_config,
+                )
+                if self._max_input_tokens is not None:
+                    summary_model.profile = {
+                        **(summary_model.profile or {}),
+                        "max_input_tokens": self._max_input_tokens,
+                    }
+            summarization_model = chat_model if summary_model is None else summary_model
             summarization_middleware = create_tool_data_summarization_middleware(
-                chat_model, backend
+                summarization_model, backend
             )
             agent_kwargs["middleware"] = [inspection_middleware, summarization_middleware]
             subagent_middleware = [
                 inspection_middleware,
-                create_tool_data_summarization_middleware(chat_model, backend),
+                create_tool_data_summarization_middleware(summarization_model, backend),
             ]
             subagent_spec["middleware"] = subagent_middleware
             if self._mode == "chat":
@@ -928,6 +940,8 @@ class DeepAgentsProvider(AgentProvider):
             if generation_callback is not None:
                 generation_callback.close_open("generation_interrupted")
             await _close_model_clients(chat_model)
+            if summary_model is not None:
+                await _close_model_clients(summary_model)
             if classifier_model is not None:
                 await _close_model_clients(classifier_model)
 

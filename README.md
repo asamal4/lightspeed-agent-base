@@ -29,3 +29,16 @@ Azure OpenAI, compatible endpoints such as vLLM, and AWS Bedrock Mantle.
 Mantle uses the OpenAI Responses API with AWS IAM credentials rather than an
 OpenAI API key. A LiteLLM proxy can also route requests to OpenAI and Gemini
 through its OpenAI-compatible API, or to Anthropic through its native Messages API.
+
+### Sampling temperature
+
+Base callers can set `ResolvedModelFamily.temperature` to request a specific
+sampling temperature, including `0.0`. It applies to main-agent generation in
+chat and batch modes, not to summarization, tool-result inspection, or
+structured-output formatting. If unset, Base does not override the provider
+integration's default. Temperature is
+separate from reasoning and never changes API selection.
+
+Choose a value supported by your backend and model. Some provider integrations
+may warn and omit temperature for fixed-sampling models. A backend may also
+ignore the value or reject the request; rejections propagate as provider errors.

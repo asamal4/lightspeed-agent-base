@@ -2,8 +2,16 @@
 
 import dataclasses
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
+
+
+def with_explicit_request_fields(options: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """Merge explicitly configured fields into the SDK's request body."""
+    explicit = {name: value for name, value in fields.items() if value is not None}
+    if not explicit:
+        return options
+    return {**options, "extra_body": {**(options.get("extra_body") or {}), **explicit}}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -95,6 +103,7 @@ class ModelParameters:
     credentials: CredentialSource | None = dataclasses.field(default=None, repr=False)
     api_key: str | None = dataclasses.field(default=None, repr=False)
     max_output_tokens: int | None = None
+    temperature: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,6 +121,7 @@ class ResolvedModelFamily:
     provider: ProviderParameters | None = None
     credentials: CredentialSource | None = dataclasses.field(default=None, repr=False)
     api_key: str | None = dataclasses.field(default=None, repr=False)
+    temperature: float | None = None
 
 
 def _is_native_openai_endpoint(base_url: str | None) -> bool:

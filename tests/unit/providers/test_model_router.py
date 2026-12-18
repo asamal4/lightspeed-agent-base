@@ -24,3 +24,15 @@ def test_model_route_has_typed_construction_inputs_without_legacy_sdk() -> None:
     assert route.route == "vertex/anthropic"
     assert route.telemetry_provider == "gcp.vertex_ai"
     assert route.model_parameters.provider.project == "test-project"
+
+
+def test_explicit_request_fields_preserve_existing_body_and_falsey_values() -> None:
+    from lightspeed_agent_core.providers.model_config import with_explicit_request_fields
+
+    original = {"extra_body": {"reasoning": {"effort": "high"}}, "stream_usage": True}
+    assert with_explicit_request_fields(original, temperature=None) == original
+    assert with_explicit_request_fields(original, temperature=0.0, enabled=False, unused=None) == {
+        "extra_body": {"reasoning": {"effort": "high"}, "temperature": 0.0, "enabled": False},
+        "stream_usage": True,
+    }
+    assert original["extra_body"] == {"reasoning": {"effort": "high"}}

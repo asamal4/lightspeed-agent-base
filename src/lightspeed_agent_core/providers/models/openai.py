@@ -14,6 +14,7 @@ from lightspeed_agent_core.providers.cloud_credentials import create_bedrock_cre
 from lightspeed_agent_core.providers.model_config import (
     BedrockCredentialSource,
     BedrockProviderParameters,
+    with_explicit_request_fields,
 )
 
 if TYPE_CHECKING:
@@ -211,6 +212,11 @@ def create_mantle_openai_model(
         auth = MantleAuth(create_bedrock_credentials(source, region), region)
     elif not parameters.api_key:
         raise ValueError("Mantle requires an AWS key pair or a Bedrock API token")
+    reasoning = (
+        _responses_reasoning_kwargs(reasoning_config)
+        if responses
+        else _chat_completions_reasoning_kwargs(reasoning_config)
+    )
     return ChatOpenAI(
         model=parameters.model,
         api_key="unused" if auth is not None else parameters.api_key,  # type: ignore[arg-type]
@@ -220,11 +226,7 @@ def create_mantle_openai_model(
         max_completion_tokens=parameters.max_output_tokens,
         http_client=create_http_client(auth=auth),
         http_async_client=create_async_http_client(auth=auth),
-        **(
-            _responses_reasoning_kwargs(reasoning_config)
-            if responses
-            else _chat_completions_reasoning_kwargs(reasoning_config)
-        ),
+        **with_explicit_request_fields(reasoning, temperature=parameters.temperature),
     )
 
 
@@ -364,7 +366,9 @@ def create_azure_model(
         if responses
         else _chat_completions_reasoning_kwargs(reasoning_config)
     )
-    model = _chat_model_with_observed_metadata(AzureChatOpenAI)(**kwargs, **reasoning)
+    model = _chat_model_with_observed_metadata(AzureChatOpenAI)(
+        **kwargs, **with_explicit_request_fields(reasoning, temperature=parameters.temperature)
+    )
     # Kept out of LangChain metadata/serialization; shared cleanup owns this resource.
     model.__dict__["_lightspeed_owned_resources"] = (auth,)
     return model
@@ -484,4 +488,6 @@ def _create_openai_model(
         # Custom clients disable LangChain's default streaming-usage request.
         kwargs["stream_usage"] = True
 
-    return model_type(**kwargs, **model_options)
+    return model_type(
+        **kwargs, **with_explicit_request_fields(model_options, temperature=parameters.temperature)
+    )

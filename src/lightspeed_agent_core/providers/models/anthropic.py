@@ -11,6 +11,8 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
+from lightspeed_agent_core.providers.model_config import with_explicit_request_fields
+
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
 
@@ -64,6 +66,9 @@ def create_direct_model(
     }
     if parameters.base_url is not None:
         kwargs["base_url"] = parameters.base_url
+    model_options = with_explicit_request_fields({}, temperature=parameters.temperature)
+    if model_options:
+        kwargs["model_kwargs"] = model_options
     if parameters.max_output_tokens is not None:
         kwargs["max_tokens"] = parameters.max_output_tokens
     thinking = reasoning_config.get("thinking") if reasoning_config else None
@@ -133,6 +138,9 @@ def create_bedrock_model(
         "region_name": provider.region,
         **credential_kwargs,
     }
+    model_options = with_explicit_request_fields({}, temperature=parameters.temperature)
+    if model_options:
+        kwargs["model_kwargs"] = model_options
     if parameters.max_output_tokens is not None:
         kwargs["max_tokens"] = parameters.max_output_tokens
     thinking = reasoning_config.get("thinking") if reasoning_config else None
@@ -230,6 +238,8 @@ def create_vertex_model(
         "async_http_client": create_async_http_client(),
     }
     kwargs["credentials"] = credentials
+    if parameters.temperature is not None:
+        kwargs["temperature"] = parameters.temperature
     if parameters.max_output_tokens is not None:
         kwargs["max_tokens"] = parameters.max_output_tokens
     if parameters.base_url is not None:
