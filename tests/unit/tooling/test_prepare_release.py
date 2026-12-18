@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import pty
 import runpy
 import subprocess
 import sys
@@ -114,15 +115,27 @@ def test_publish_checks_release_archive_identity(
         check(archive, project)
 
 
-@pytest.mark.parametrize("case", ["bad-hash", "wrong-project", "stale", "valid"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "bad-hash",
+        "wrong-project",
+        "stale",
+        "valid",
+        "wrong-version-dry-run",
+        "declined",
+        "noninteractive",
+    ],
+)
 def test_quay_publish_target_gates_upload(tmp_path: Path, case: str) -> None:
     repo = SCRIPT.parents[1]
     project = tomllib.loads((repo / "pyproject.toml").read_text())["project"]
     version = project["version"]
-    root = f"lightspeed_agent_base-{version}"
+    archive_version = "0.0.0" if case == "wrong-version-dry-run" else version
+    root = f"lightspeed_agent_base-{archive_version}"
     archive = tmp_path / f"{root}.tar.gz"
     name = "wrong-project" if case == "wrong-project" else project["name"]
-    metadata = f"Name: {name}\nVersion: {version}\n".encode()
+    metadata = f"Name: {name}\nVersion: {archive_version}\n".encode()
     with tarfile.open(archive, "w:gz") as tar:
         info = tarfile.TarInfo(f"{root}/PKG-INFO")
         info.size = len(metadata)
@@ -135,7 +148,7 @@ def test_quay_publish_target_gates_upload(tmp_path: Path, case: str) -> None:
     uv.write_text(
         f"#!{sys.executable}\n"
         "import io, json, os, runpy, sys, urllib.request\n"
-        "command, *args = sys.argv[5:]\n"
+        "command, *args = sys.argv[5:] if sys.argv[3] == '--group' else sys.argv[3:]\n"
         "if command == 'python':\n"
         "    urllib.request.urlopen = lambda *a, **k: io.StringIO(json.dumps(\n"
         "        {'releases': {os.environ['TEST_PYPI_VERSION']: [{}]}}))\n"
@@ -148,31 +161,46 @@ def test_quay_publish_target_gates_upload(tmp_path: Path, case: str) -> None:
     )
     uv.chmod(0o755)
     uploaded = tmp_path / "uploaded"
-    result = subprocess.run(  # noqa: S603 - fixed test command with local stubs
-        [  # noqa: S607 - make is supplied by the test environment
-            "make",
-            "publish-pypi-from-quay",
-            f"UV={uv}",
-            f"OCI_REF=quay.io/example/base@sha256:{'a' * 64}",
-            f"SDIST_SHA256={digest}",
-        ],
-        cwd=repo,
-        env={
-            **os.environ,
-            "PATH": f"{tmp_path}:{os.environ['PATH']}",
-            "TEST_ARCHIVE": str(archive),
-            "TEST_PYPI_VERSION": version if case == "stale" else "0.0.0",
-            "TEST_UPLOAD": str(uploaded),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    controller, terminal = pty.openpty()
+    try:
+        os.write(controller, b"no\n" if case == "declined" else b"yes\n")
+        result = subprocess.run(  # noqa: S603 - fixed test command with local stubs
+            [  # noqa: S607 - make is supplied by the test environment
+                "make",
+                "publish-pypi-from-quay",
+                f"UV={uv}",
+                f"OCI_REF=quay.io/example/base@sha256:{'a' * 64}",
+                f"SDIST_SHA256={digest}",
+                f"DRY_RUN={int(case == 'wrong-version-dry-run')}",
+            ],
+            cwd=repo,
+            env={
+                **os.environ,
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "TEST_ARCHIVE": str(archive),
+                "TEST_PYPI_VERSION": version if case == "stale" else "0.0.0",
+                "TEST_UPLOAD": str(uploaded),
+            },
+            stdin=subprocess.DEVNULL if case == "noninteractive" else terminal,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.close(terminal)
+        os.close(controller)
     if case == "valid":
         assert result.returncode == 0, result.stderr
         assert uploaded.exists()
     else:
         assert result.returncode != 0
         assert not uploaded.exists()
-        expected = {"bad-hash": "checksum", "wrong-project": "metadata", "stale": "greater than"}
+        expected = {
+            "bad-hash": "checksum",
+            "wrong-project": "metadata",
+            "stale": "greater than",
+            "wrong-version-dry-run": "expected sdist filename",
+            "declined": "upload cancelled",
+            "noninteractive": "requires interactive confirmation",
+        }
         assert expected[case] in (result.stdout + result.stderr).lower()

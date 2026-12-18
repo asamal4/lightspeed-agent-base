@@ -32,11 +32,13 @@ def check_release_sdist(archive: Path, project_file: Path) -> str:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--metadata-only", action="store_true", help="Skip the PyPI version check")
     args = parser.parse_args()
     try:
         script = Path(__file__).resolve()
         version = check_release_sdist(args.archive, script.parents[1] / "pyproject.toml")
-        release = runpy.run_path(str(script.with_name("prepare-release.py")))
-        release["next_version"](release["latest_pypi_version"](), version)
+        if not args.metadata_only:
+            release = runpy.run_path(str(script.with_name("prepare-release.py")))
+            release["next_version"](release["latest_pypi_version"](), version)
     except (OSError, ValueError, tarfile.TarError) as exc:
         raise SystemExit(f"Cannot publish sdist: {exc}") from None

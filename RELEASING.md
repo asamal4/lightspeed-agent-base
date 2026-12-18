@@ -62,26 +62,56 @@ make publish                 # next patch after the highest stable PyPI release
 make publish VERSION=0.2.0   # optional explicit stable version
 ```
 
-The command opens a version-bump PR updating `pyproject.toml` and `uv.lock`. It does not change your checkout
-or bypass review. Merging the bump does not publish. Konflux builds and checks
-release candidates; only an authorized maintainer uploads to PyPI, manually.
-Test one Konflux Quay sdist for the release version in both Service and Sandbox.
-Record its immutable OCI reference and sdist SHA-256 with both test results.
+This opens a PR updating `pyproject.toml` and `uv.lock` without changing your
+checkout. Wait for Konflux checks and review, then merge the PR. Merging does
+not upload to PyPI.
 
-After the version-bump PR merges, update your trusted local checkout to the
-reviewed release commit. Confirm that its `pyproject.toml` contains the version
-you intend to release, then run this one command with the recorded values:
+### Preview the release candidate
+
+With `oras` installed, run:
 
 ```bash
-make publish-pypi-from-quay OCI_REF='quay.io/<repository>@sha256:<oci-digest>' SDIST_SHA256='<tested-sdist-hash>'
+make publish-pypi-from-quay DRY_RUN=1
 ```
 
-The target downloads the artifact by digest, checks that it contains exactly
-one sdist, verifies the SHA-256 and checks the project name and version against
-`pyproject.toml`. It also requires the release version to be newer than the
-latest stable PyPI release. It runs Twine's metadata checks, then uploads
-those same bytes without rebuilding. No separate download or file selection is
-needed. The target does not create a GitHub tag or Release.
+The target finds the release
+PR merged at the tip of upstream `main`, checks that the PR head passed the
+Konflux sdist check, and resolves its Quay candidate tag to an immutable digest
+before downloading. It shows the PR number, merge date, version, archive
+filename and size, OCI reference, and downloaded sdist SHA-256. It also checks
+the archive's project name and version against the local `pyproject.toml`, so
+update your checkout to the reviewed release first. The dry run never prompts
+or uploads. Its checksum describes the downloaded archive; it
+is not a separate checksum retrieved from the CI run.
+
+Test the same digest-pinned archive in Service and Sandbox. Record the printed
+OCI reference and sdist SHA-256 with both test results.
+
+### Upload the tested archive
+
+Update your trusted local checkout to the reviewed release version. If the
+latest candidate still matches both values you tested, run:
+
+```bash
+make publish-pypi-from-quay
+```
+
+Review the displayed archive, OCI digest, and checksum against your test
+records. Type `yes` only if they match. Anything else cancels; non-interactive
+runs refuse to upload. To select the exact tested archive explicitly (including
+when upstream `main` has moved past the release PR), use:
+
+```bash
+make publish-pypi-from-quay \
+  OCI_REF='quay.io/<repository>@sha256:<oci-digest>' \
+  SDIST_SHA256='<tested-sdist-hash>'
+```
+
+The explicit form verifies the supplied SHA-256 before prompting. Before upload,
+the target checks the sdist's project name and version against `pyproject.toml`,
+requires a newer version than the latest stable PyPI release, and runs Twine's
+metadata checks. It uploads the downloaded bytes without rebuilding or creating
+a GitHub tag or Release.
 
 Before uploading, sign in to [PyPI account settings](https://pypi.org/manage/account/)
 with a Maintainer or Owner account and create an API token scoped to
