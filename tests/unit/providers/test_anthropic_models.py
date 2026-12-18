@@ -450,12 +450,14 @@ async def test_vertex_requests_preserve_api_version_and_explicit_paths(
 @pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens"])
 @pytest.mark.parametrize("max_output_tokens", [None, 4096], ids=["sdk-default", "explicit-limit"])
 @pytest.mark.parametrize("temperature", [None, 0.0])
+@pytest.mark.parametrize("use_proxy", [False, True], ids=["no-proxy", "proxy"])
 async def test_classifier_output_budget_reaches_anthropic_http_request(
     monkeypatch: pytest.MonkeyPatch,
     hosting: str,
     max_output_tokens: int | None,
     stop_reason: str,
     temperature: float | None,
+    use_proxy: bool,
 ) -> None:
     from lightspeed_agent_core.inspection.client import LangChainClassifierClient
     from lightspeed_agent_core.inspection.errors import ClassifierResponseError
@@ -471,6 +473,8 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
     from lightspeed_agent_core.providers.models import anthropic as anthropic_models
 
     requests: list[httpx.Request] = []
+    proxy = tls.ProxyRouting(proxy_url="http://proxy.test:3128") if use_proxy else None
+    client_proxies: list[httpx.Proxy | None] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
@@ -493,8 +497,17 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
     transport = httpx.MockTransport(respond)
     with httpx.Client(transport=transport) as sync_client:
         async with httpx.AsyncClient(transport=transport) as async_client:
-            monkeypatch.setattr(tls, "create_http_client", lambda: sync_client)
-            monkeypatch.setattr(tls, "create_async_http_client", lambda: async_client)
+
+            def build_sync(*, proxy: httpx.Proxy | None = None) -> httpx.Client:
+                client_proxies.append(proxy)
+                return sync_client
+
+            def build_async(*, proxy: httpx.Proxy | None = None) -> httpx.AsyncClient:
+                client_proxies.append(proxy)
+                return async_client
+
+            monkeypatch.setattr(tls, "create_http_client", build_sync)
+            monkeypatch.setattr(tls, "create_async_http_client", build_async)
             if hosting == "direct":
                 model = anthropic_models.create_direct_model(
                     ModelParameters(
@@ -502,6 +515,7 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
                         credentials=AnthropicCredentialSource(api_key="test-api-key"),
                         max_output_tokens=max_output_tokens,
                         temperature=temperature,
+                        proxy_routing=proxy,
                     )
                 )
             elif hosting == "bedrock":
@@ -515,6 +529,7 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
                         ),
                         max_output_tokens=max_output_tokens,
                         temperature=temperature,
+                        proxy_routing=proxy,
                     )
                 )
             else:
@@ -527,6 +542,7 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
                         credentials=VertexCredentialSource(Path("/unused/credentials.json")),
                         max_output_tokens=max_output_tokens,
                         temperature=temperature,
+                        proxy_routing=proxy,
                     )
                 )
                 model.async_client.access_token = "test-token"  # noqa: S105 - offline SDK credential
@@ -547,6 +563,11 @@ async def test_classifier_output_budget_reaches_anthropic_http_request(
                 assert error.value.issue == "output_limit"
             else:
                 assert (await call).injection_detected is False
+    assert client_proxies
+    if proxy:
+        assert all(item is not None and str(item.url) == proxy.proxy_url for item in client_proxies)
+    else:
+        assert all(item is None for item in client_proxies)
     assert len(requests) == 1
     body = json.loads(requests[0].content)
     assert body.get("temperature") == temperature
@@ -933,6 +954,7 @@ def _anthropic_family_for(
         name="anthropic",
         hosting=hosting,
         temperature=None,
+        proxy_routing=None,
         model=params.model,
         base_url=params.base_url,
         provider=params.provider,

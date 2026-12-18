@@ -6,7 +6,7 @@ import dataclasses
 import logging
 import ssl
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypedDict, cast
 
 import httpx
 
@@ -31,6 +31,27 @@ class TLSConfig:
     cipher_suites: tuple[str, ...]
     ca_bundle_path: Path | None = None
     ssl_context: ssl.SSLContext | None = None
+
+
+class _ProxyOptions(TypedDict, total=False):
+    proxy: httpx.Proxy
+
+
+@dataclasses.dataclass(frozen=True)
+class ProxyRouting:
+    """Optional forward proxy and CA for the TLS connection to the proxy."""
+
+    proxy_url: str | None = dataclasses.field(default=None, repr=False)
+    proxy_ca_cert_path: Path | None = None
+
+    def httpx_options(self) -> _ProxyOptions:
+        """Build explicit proxy options without changing destination TLS trust."""
+        # AgentExecutor removes proxy configurations without a URL.
+        url = cast(str, self.proxy_url)
+        context = None
+        if url.lower().startswith("https://") and self.proxy_ca_cert_path is not None:
+            context = ssl.create_default_context(cafile=str(self.proxy_ca_cert_path))
+        return {"proxy": httpx.Proxy(url=url, ssl_context=context)}
 
 
 _runtime_ssl_context: ssl.SSLContext | None = None

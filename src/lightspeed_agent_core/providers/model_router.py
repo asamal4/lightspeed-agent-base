@@ -84,6 +84,7 @@ def resolve_model_route(
                         create_model=create_mantle_openai_model,
                         model_parameters=ModelParameters(
                             temperature=model_family.temperature,
+                            proxy_routing=model_family.proxy_routing,
                             model=effective_model,
                             base_url=model_family.base_url,
                             provider=model_family.provider,
@@ -110,6 +111,7 @@ def resolve_model_route(
                         create_model=create_azure_model,
                         model_parameters=ModelParameters(
                             temperature=model_family.temperature,
+                            proxy_routing=model_family.proxy_routing,
                             model=effective_model,
                             base_url=model_family.base_url,
                             provider=model_family.provider,
@@ -145,6 +147,7 @@ def resolve_model_route(
                         ),
                         model_parameters=ModelParameters(
                             temperature=model_family.temperature,
+                            proxy_routing=model_family.proxy_routing,
                             model=effective_model,
                             base_url=model_family.base_url,
                             api_key=model_family.api_key,
@@ -171,6 +174,7 @@ def resolve_model_route(
                 create_model=create_vertex_gemini_model,
                 model_parameters=ModelParameters(
                     temperature=model_family.temperature,
+                    proxy_routing=model_family.proxy_routing,
                     model=effective_model,
                     base_url=model_family.base_url,
                     provider=model_family.provider,
@@ -199,6 +203,7 @@ def resolve_model_route(
                         create_model=create_vertex_model,
                         model_parameters=ModelParameters(
                             temperature=model_family.temperature,
+                            proxy_routing=model_family.proxy_routing,
                             model=effective_model,
                             base_url=base_url,
                             provider=model_family.provider,
@@ -221,6 +226,7 @@ def resolve_model_route(
                         create_model=create_mantle_openai_model,
                         model_parameters=ModelParameters(
                             temperature=model_family.temperature,
+                            proxy_routing=model_family.proxy_routing,
                             model=effective_model,
                             base_url=base_url,
                             provider=model_family.provider,
@@ -239,6 +245,7 @@ def resolve_model_route(
                         create_model=create_bedrock_model,
                         model_parameters=ModelParameters(
                             temperature=model_family.temperature,
+                            proxy_routing=model_family.proxy_routing,
                             model=effective_model,
                             base_url=base_url,
                             provider=model_family.provider,
@@ -265,6 +272,7 @@ def resolve_model_route(
                         create_model=create_direct_model,
                         model_parameters=ModelParameters(
                             temperature=model_family.temperature,
+                            proxy_routing=model_family.proxy_routing,
                             model=effective_model,
                             base_url=base_url,
                             credentials=model_family.credentials,

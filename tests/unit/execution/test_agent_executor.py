@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY, AsyncMock, Mock
@@ -12,6 +13,7 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 
+from lightspeed_agent_core.connectivity.tls import ProxyRouting
 from lightspeed_agent_core.execution_types import (
     ExecutionMode,
     ProviderEvent,
@@ -23,6 +25,28 @@ from lightspeed_agent_core.execution_types import (
 from lightspeed_agent_core.executor import AgentExecutor
 from lightspeed_agent_core.providers.model_config import ResolvedModelFamily
 from tests.helpers import TEST_FILESYSTEM, make_model_route
+
+
+@pytest.mark.parametrize("url", [None, "", "  ", " https://proxy.test:3129 "])
+def test_constructor_normalizes_proxy(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, url: str | None
+) -> None:
+    route = make_model_route(Mock())
+    routing = ProxyRouting(proxy_url=url, proxy_ca_cert_path=Path("/unused/proxy-ca.pem"))
+    route = replace(route, model_parameters=replace(route.model_parameters, proxy_routing=routing))
+    provider = Mock()
+    monkeypatch.setattr("lightspeed_agent_core.executor.DeepAgentsProvider", provider)
+
+    AgentExecutor(model_route=route, mode="chat", filesystem=TEST_FILESYSTEM)
+
+    configured = provider.call_args.kwargs["model_route"].model_parameters.proxy_routing
+    if url and url.strip():
+        assert configured == replace(routing, proxy_url=url.strip())
+        assert not caplog.records
+    else:
+        assert configured is None
+        assert caplog.messages == ["Ignoring proxy configuration without a URL"]
+        assert route.model_parameters.proxy_routing == routing
 
 
 @pytest.mark.parametrize("mode", ["batch", "chat"])

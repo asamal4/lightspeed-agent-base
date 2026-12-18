@@ -41,6 +41,11 @@ async def _close_model_clients(model: Any) -> None:
             clients.append(model_state[name])
 
     try:
+        # A model-level async close can own multiple pools (e.g. Gemini).
+        model_close = getattr(model, "aclose", None)
+        if inspect.iscoroutinefunction(model_close):
+            await model_close()
+            return
         for client in clients:
             close = getattr(client, "aclose", None) or getattr(client, "close", None)
             if close is not None:
