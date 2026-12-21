@@ -71,7 +71,7 @@ def test_constructor_routes_without_mode_and_forwards_policy(
     resolver.assert_called_once_with(model_family=family)
     provider_constructor.assert_called_once_with(
         model_route=route,
-        max_input_tokens=None,
+        context_window=None,
         mode=mode,
         filesystem=TEST_FILESYSTEM,
         tool_output_redaction_enabled=False,
@@ -108,7 +108,7 @@ async def test_validated_route_reuses_provider_stream(
     assert [event async for event in executor.streaming_query(request=query)][-1] is result
     constructor.assert_called_once_with(
         model_route=route,
-        max_input_tokens=None,
+        context_window=None,
         mode="batch",
         filesystem=TEST_FILESYSTEM,
         tool_output_redaction_enabled=True,
@@ -208,7 +208,7 @@ async def test_batch_returns_stream_result_unchanged(query: ProviderQueryOptions
         input_tokens=7,
         output_tokens=3,
         step_limit_recovered=True,
-        compacted_history=(("earlier query", "summary"),),
+        compacted_history=[("earlier query", "summary")],
     )
     executor = FakeExecutor([TextDeltaEvent(text="answer"), result])
     # Identity ensures the collector preserves all terminal metadata, not just text.
@@ -291,14 +291,13 @@ async def test_chat_streams_before_completion_and_closes_model_client(
 
 
 @pytest.mark.parametrize(
-    ("window", "output_limit", "input_limit"),
-    [(2000, None, 2000), (None, 100, None), (2000, 100, 1900)],
+    ("window", "output_limit"),
+    [(None, None), (2000, None), (None, 100), (2000, 100)],
 )
 def test_optional_token_overrides(
     monkeypatch: pytest.MonkeyPatch,
     window: int | None,
     output_limit: int | None,
-    input_limit: int | None,
 ) -> None:
     provider = Mock()
     monkeypatch.setattr("lightspeed_agent_core.executor.DeepAgentsProvider", provider)
@@ -312,7 +311,8 @@ def test_optional_token_overrides(
         max_output_tokens=output_limit,
     )
     kwargs = provider.call_args.kwargs
-    assert kwargs["max_input_tokens"] == input_limit
+    assert "max_input_tokens" not in kwargs
+    assert kwargs["context_window"] == window
     assert kwargs["model_route"].model_parameters.max_output_tokens == (output_limit or original)
     assert route.model_parameters.max_output_tokens == original
 

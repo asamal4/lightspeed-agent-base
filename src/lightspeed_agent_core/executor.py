@@ -87,11 +87,12 @@ class AgentExecutor:
         ):
             if limit is not None and (type(limit) is not int or limit <= 0):
                 raise ValueError(f"{name} must be a positive integer")
-        max_input_tokens: int | None = None
-        if context_window is not None:
-            if max_output_tokens is not None and max_output_tokens >= context_window:
-                raise ValueError("max_output_tokens must be less than context_window")
-            max_input_tokens = context_window - (max_output_tokens or 0)
+        if (
+            context_window is not None
+            and max_output_tokens is not None
+            and max_output_tokens >= context_window
+        ):
+            raise ValueError("max_output_tokens must be less than context_window")
         if max_output_tokens is not None:
             model_route = replace(
                 model_route,
@@ -108,7 +109,7 @@ class AgentExecutor:
         )
         self._provider = DeepAgentsProvider(
             model_route=model_route,
-            max_input_tokens=max_input_tokens,
+            context_window=context_window,
             mode=mode,
             filesystem=filesystem,
             tool_output_redaction_enabled=tool_output_redaction_enabled,
