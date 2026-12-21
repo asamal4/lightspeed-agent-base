@@ -975,7 +975,7 @@ async def test_summarization_uses_model_without_temperature_and_closes_it() -> N
             model_route=route,
             mode="batch",
             filesystem=TEST_FILESYSTEM,
-            max_input_tokens=4096,
+            context_window=4096,
         )
         with pytest.raises(RuntimeError, match="stop after capturing summary model"):
             await _collect_events(
@@ -3874,6 +3874,285 @@ async def test_closing_chat_stream_discards_pending_approval(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("window", [8192, None])
+async def test_initial_rag_fits_shared_prompt_budget(tmp_path, streaming, window):
+    from langchain_core.messages import AIMessage
+
+    from lightspeed_agent_core.execution_types import RagChunk
+    from lightspeed_agent_core.executor import AgentExecutor
+
+    model, inputs = _capturing_fake_chat_model([AIMessage(content="answer")])
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=TEST_FILESYSTEM,
+        context_window=window,
+    )
+    rag = [
+        RagChunk("Keep this context."),
+        RagChunk("Lower priority. " * 2048, doc_url="https://example.com/doc", doc_title="Doc"),
+        RagChunk("Lowest priority."),
+    ]
+    request = _base_options(
+        cwd=str(tmp_path),
+        prompt="Keep this question.",
+        rag=rag,
+        tool_output_inspection_enabled=False,
+    )
+    if streaming:
+        events = [event async for event in executor.streaming_query(request=request)]
+        result = events[-1]
+        assert isinstance(result, ResultEvent)
+    else:
+        result = await executor.batch_query(request=request)
+    assert result.text == "answer"
+    text = "\n".join(message.text for message in inputs[-1])
+    assert "Keep this question." in text
+    assert "Keep this context." in text
+    if window is None:
+        assert result.used_rag == rag
+    else:
+        assert len(result.used_rag) == 2
+        assert result.used_rag[0] == rag[0]
+        shortened = result.used_rag[1]
+        assert 0 < len(shortened.text) < len(rag[1].text)
+        assert rag[1].text.startswith(shortened.text)
+        assert shortened == replace(rag[1], text=shortened.text)
+        assert shortened.text in text
+        assert "Lowest priority." not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("oversized_summary", [False, True])
+async def test_initial_ceiling_triggers_history_compaction(tmp_path, streaming, oversized_summary):
+    """Fit below the normal compaction trigger without discarding required input."""
+    from langchain_core.messages import AIMessage
+
+    from lightspeed_agent_core.execution_types import HistoryCompressionStartEvent, RagChunk
+    from lightspeed_agent_core.executor import AgentExecutor
+
+    model, inputs = _capturing_fake_chat_model(
+        [
+            AIMessage(content="Summary of earlier turns." * (1000 if oversized_summary else 1)),
+            AIMessage(content="answer"),
+        ]
+    )
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=TEST_FILESYSTEM,
+        context_window=8192,
+    )
+    request = _base_options(
+        cwd=str(tmp_path),
+        prompt="Keep this question.",
+        history=[("Old history. " * 1400, "Old answer."), ("Recent question.", "Recent answer.")],
+        rag=[RagChunk("Keep this context. " * 250)],
+        tool_output_inspection_enabled=False,
+    )
+    events = []
+    if streaming:
+        events = [event async for event in executor.streaming_query(request=request)]
+        result = events[-1]
+        assert isinstance(result, ResultEvent)
+    else:
+        result = await executor.batch_query(request=request, on_event=events.append)
+    assert result.text == "answer"
+    assert (result.compacted_history is None) == oversized_summary
+    assert result.truncated_history == (
+        [("Recent question.", "Recent answer.")] if oversized_summary else None
+    )
+    assert any(isinstance(event, HistoryCompressionStartEvent) for event in events)
+    text = "\n".join(message.text for message in inputs[-1])
+    assert "Keep this question." in text
+    assert "Keep this context." in text
+    assert ("Summary of earlier turns." in text) != oversized_summary
+    if oversized_summary:
+        assert "Recent question." in text
+        assert "Recent answer." in text
+    assert "Old history." not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window", [None, 8192])
+@pytest.mark.parametrize("output_cap", [None, 2048])
+async def test_initial_fit_uses_native_limits_and_reserves_output_once(
+    tmp_path, window, output_cap
+):
+    from langchain_core.messages import AIMessage
+
+    from lightspeed_agent_core.execution_types import RagChunk
+    from lightspeed_agent_core.executor import AgentExecutor
+
+    model, inputs = _capturing_fake_chat_model([AIMessage(content="answer")])
+    model.profile = {"max_input_tokens": 8192}
+
+    def create_model(parameters, _reasoning):
+        model.__dict__["max_tokens"] = parameters.max_output_tokens or 2048
+        return model
+
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(create_model),
+        filesystem=TEST_FILESYSTEM,
+        context_window=window,
+        max_output_tokens=output_cap,
+    )
+    fits = RagChunk("Relevant text. " * 500)
+    remainder = RagChunk("Optional detail. " * 2048)
+    result = await executor.batch_query(
+        request=_base_options(
+            cwd=str(tmp_path),
+            rag=[fits, remainder],
+            tool_output_inspection_enabled=False,
+        )
+    )
+    assert result.text == "answer"
+    assert model.profile["max_input_tokens"] == 8192
+    assert result.used_rag[0] == fits
+    assert 0 < len(result.used_rag[1].text) < len(remainder.text)
+    assert fits.text in inputs[0][-1].text
+
+
+@pytest.mark.asyncio
+async def test_initial_rag_fitting_includes_skill_instructions(tmp_path):
+    from deepagents.middleware.summarization import SummarizationMiddleware
+    from langchain_core.messages import AIMessage, SystemMessage
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    from lightspeed_agent_core.execution_types import RagChunk
+    from lightspeed_agent_core.executor import AgentExecutor
+
+    skills_dir = tmp_path / "skills"
+    skill = skills_dir / "context-probe"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: context-probe\ndescription: Probe skill budgeting.\n---\nInstructions.\n"
+    )
+    model, inputs = _capturing_fake_chat_model([AIMessage(content="answer")])
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=replace(TEST_FILESYSTEM, skills_dir=skills_dir),
+        context_window=8192,
+    )
+    observed = []
+    native = SummarizationMiddleware.awrap_model_call
+
+    async def capture(self, request, handler):
+        observed.append((self._input_budget(request), request.tools))
+        return await native(self, request, handler)
+
+    with patch.object(SummarizationMiddleware, "awrap_model_call", capture):
+        result = await executor.batch_query(
+            request=_base_options(
+                cwd=str(tmp_path),
+                rag=[RagChunk("Optional detail. " * 3000)],
+                tool_output_inspection_enabled=False,
+            )
+        )
+    assert result.text == "answer"
+    assert result.used_rag
+    [(budget, tools)] = observed
+    [messages] = inputs
+    [system] = [message for message in messages if isinstance(message, SystemMessage)]
+    assert system.text.count("Probe skill budgeting.") == 1
+    assert count_tokens_approximately(messages, tools=tools) <= budget
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("window", "output_override"), [(16384, 2048), (16384, None), (32768, 18000)]
+)
+async def test_fitted_rag_and_tool_reserve_survive_next_model_call(
+    tmp_path, window, output_override
+):
+    from deepagents.middleware.summarization import SummarizationMiddleware
+    from langchain_core.messages import AIMessage
+    from langchain_core.messages.utils import count_tokens_approximately
+    from langchain_core.tools import tool
+
+    from lightspeed_agent_core.execution_types import RagChunk
+    from lightspeed_agent_core.executor import AgentExecutor
+
+    @tool
+    def lookup() -> str:
+        """Look up a value."""
+        return "found"
+
+    model, inputs = _capturing_fake_chat_model(
+        [
+            AIMessage(content="", tool_calls=[{"name": "lookup", "args": {}, "id": "lookup-1"}]),
+            AIMessage(content="answer"),
+        ]
+    )
+    model.__dict__["max_tokens"] = output_override or 2048
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=TEST_FILESYSTEM,
+        context_window=window,
+        max_output_tokens=output_override,
+    )
+    observed_tools = []
+    native = SummarizationMiddleware.awrap_model_call
+
+    async def capture(self, request, handler):
+        observed_tools.append(request.tools)
+        return await native(self, request, handler)
+
+    with patch.object(SummarizationMiddleware, "awrap_model_call", capture):
+        result = await executor.batch_query(
+            request=_base_options(
+                cwd=str(tmp_path),
+                rag=[RagChunk("Context. " * 5000)],
+                tools=[lookup],
+                tool_output_inspection_enabled=False,
+            )
+        )
+    assert result.text == "answer"
+    assert len(inputs) == 2
+    budget = (window - (output_override or 2048) + 1) // 2
+    assert count_tokens_approximately(inputs[0], tools=observed_tools[0]) <= budget
+    fitted = result.used_rag[0].text
+    assert fitted in inputs[0][-1].text
+    assert any(fitted in message.text for message in inputs[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_assembled_required_input_overflow_skips_all_model_calls(tmp_path, streaming):
+    from langchain_core.exceptions import ContextOverflowError
+    from langchain_core.messages import AIMessage
+
+    from lightspeed_agent_core.execution_types import RagChunk
+    from lightspeed_agent_core.executor import AgentExecutor
+
+    model, inputs = _capturing_fake_chat_model([AIMessage(content="unused")])
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=TEST_FILESYSTEM,
+        context_window=2048,
+    )
+    request = _base_options(
+        cwd=str(tmp_path),
+        history=[("Prior question.", "Prior answer.")],
+        rag=[RagChunk("Optional context.")],
+        tool_output_inspection_enabled=False,
+    )
+    if streaming:
+        with pytest.raises(ContextOverflowError, match="Required input exceeds"):
+            _events = [event async for event in executor.streaming_query(request=request)]
+    else:
+        with pytest.raises(ContextOverflowError, match="Required input exceeds"):
+            await executor.batch_query(request=request)
+    assert not inputs
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [True, False], ids=["stream", "batch"])
 @pytest.mark.parametrize(
     "compaction", ["proactive", "none", "reactive", "fallback", "fallback-tool", "truncated"]
@@ -3933,7 +4212,7 @@ async def test_executor_returns_compacted_prior_history(
     request = _base_options(
         cwd=str(tmp_path),
         prompt="Current question?",
-        history=tuple((f"Prior question {i}", f"Prior answer {i}") for i in range(12)),
+        history=[(f"Prior question {i}", f"Prior answer {i}") for i in range(12)],
         tool_output_inspection_enabled=False,
     )
     events: list[Any] = []
@@ -4009,7 +4288,7 @@ async def test_executor_returns_compacted_prior_history(
     assert result.output_tokens == (10 if compaction == "proactive" else 6)
     assert any(message.text.endswith("Current question?") for message in inputs[-1])
     if compaction == "none":
-        assert result.compacted_history == request.history
+        assert result.compacted_history is None
         assert not any(
             isinstance(event, (HistoryCompressionStartEvent, HistoryCompressionEndEvent))
             for event in events
@@ -4017,7 +4296,7 @@ async def test_executor_returns_compacted_prior_history(
         return
     if compaction in {"fallback", "fallback-tool", "truncated"}:
         assert not any("Partial summary" in message.text for message in inputs[-1])
-        assert result.compacted_history == request.history
+        assert result.compacted_history is None
         assert any("Prior question 11" in message.text for message in inputs[-1])
         assert not any("Prior question 0" in message.text for message in inputs[-1])
     else:

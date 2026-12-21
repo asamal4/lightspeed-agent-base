@@ -144,7 +144,7 @@ async def test_openai_history_compaction(
         return {**original_defaults(model), "trigger": ("messages", 20), "keep": ("messages", 5)}
 
     monkeypatch.setattr(summarization, "compute_summarization_defaults", defaults)
-    history = tuple((f"What is record {i}?", f"Record {i} is archived.") for i in range(pair_count))
+    history = [(f"What is record {i}?", f"Record {i} is archived.") for i in range(pair_count)]
     executor = AgentExecutor(model_route=route, mode="chat", filesystem=filesystem)
     request = ProviderQueryOptions(
         owner_id="test-owner",
@@ -166,7 +166,7 @@ async def test_openai_history_compaction(
         if isinstance(event, (HistoryCompressionStartEvent, HistoryCompressionEndEvent))
     ]
     if pair_count == 2:
-        assert terminal.compacted_history == history
+        assert terminal.compacted_history is None
         assert not compression
     else:
         assert terminal.compacted_history

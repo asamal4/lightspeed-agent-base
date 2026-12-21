@@ -154,10 +154,14 @@ class ResultEvent:
     response_model: str = ""
     step_limit_recovered: bool = False
     referenced_documents: tuple[RHOKPCitation, ...] = field(default=(), kw_only=True)
-    # Prior (query, result) pairs for chat: original on no compaction or fallback,
-    # otherwise summarized plus retained pairs. None for batch.
+    # Retrieved chunks included in the initial prompt, with any shortening applied.
+    used_rag: list[RagChunk] = field(default_factory=list, kw_only=True)
+    # Replacement prior (query, result) pairs after successful chat compaction.
+    # None means leave stored history unchanged (including on fallback or in batch).
     # Does not include the current turn, which the caller appends once.
-    compacted_history: tuple[tuple[str, str], ...] | None = None
+    compacted_history: list[tuple[str, str]] | None = None
+    # Temporary suffix used for this request only; [] means all prior turns were omitted.
+    truncated_history: list[tuple[str, str]] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -271,12 +275,23 @@ ProviderEvent = (
 )
 
 
+@dataclass(frozen=True)
+class RagChunk:
+    """Retrieved text and optional source metadata."""
+
+    text: str
+    doc_url: str | None = None
+    doc_title: str | None = None
+
+
 @dataclass
 class ProviderQueryOptions:
     """Caller-prepared execution input; an output schema requests final shaping."""
 
     prompt: str
-    history: tuple[tuple[str, str], ...] = field(default=(), kw_only=True)
+    history: list[tuple[str, str]] | None = field(default=None, kw_only=True)
+    # Retrieved context, highest priority first; lower-priority chunks may be dropped to fit.
+    rag: list[RagChunk] | None = field(default=None, kw_only=True)
     owner_id: str | None = field(default=None, kw_only=True)
     system_prompt: str
     max_turns: int

@@ -73,6 +73,14 @@ def create_tool_data_summarization_middleware(model: Any, backend: Any) -> Any:
     from langchain_core.messages.utils import count_tokens_approximately
 
     class ToolDataSummarizationMiddleware(SummarizationMiddleware):
+        prepare_initial_request: Any = None
+
+        async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+            if self.prepare_initial_request is not None:
+                # Reuse the native budget after framework tools are attached.
+                request = await self.prepare_initial_request(request, self._input_budget(request))
+            return await super().awrap_model_call(request, handler)
+
         @property
         def name(self) -> str:
             return "SummarizationMiddleware"
@@ -96,8 +104,11 @@ def create_tool_data_summarization_middleware(model: Any, backend: Any) -> Any:
             )
             return response.text.strip()
 
-        def history_cutoff(self, messages: list[AnyMessage], system_message: Any) -> int:
-            tokens = self._count_tokens(messages, system_message, None)
+        def history_cutoff(
+            self, messages: list[AnyMessage], system_message: Any, tools: list[Any] | None = None
+        ) -> int:
+            assembled = [system_message, *messages] if system_message is not None else messages
+            tokens = count_tokens_approximately(assembled, tools=tools)
             if not self._should_summarize(messages, tokens):
                 return 0
             return self._determine_cutoff_index(messages)

@@ -176,7 +176,7 @@ class DeepAgentsProvider(AgentProvider):
         tool_output_redaction_enabled: bool = True,
         approval_type: ApprovalType = ApprovalType.NEVER,
         approval_timeout_seconds: float = 600,
-        max_input_tokens: int | None = None,
+        context_window: int | None = None,
         continuation_timeout_seconds: float = 600,
         continuation_store: PendingResponseStore[ContinuationResponse] | None = None,
         approval_store: PendingResponseStore[bool] | None = None,
@@ -184,7 +184,7 @@ class DeepAgentsProvider(AgentProvider):
         if mode not in ("chat", "batch"):
             raise ValueError(f"Unsupported execution mode: {mode!r}")
         self._model_route = model_route
-        self._max_input_tokens = max_input_tokens
+        self._context_window = context_window
         self._mode = mode
         self._approval_type = approval_type
         self._approval_timeout_seconds = approval_timeout_seconds
@@ -340,10 +340,10 @@ class DeepAgentsProvider(AgentProvider):
             self._model_route.model_parameters, options.reasoning_config
         )
         try:
-            if self._max_input_tokens is not None:
+            if self._context_window is not None:
                 chat_model.profile = {
                     **(chat_model.profile or {}),
-                    "max_input_tokens": self._max_input_tokens,
+                    "max_input_tokens": self._context_window,
                 }
             from deepagents.middleware.filesystem import FilesystemPermission
 
@@ -509,16 +509,17 @@ class DeepAgentsProvider(AgentProvider):
                 on_tool_result=retain_tool_result,
                 trusted_tool_names=trusted_tool_names,
             )
-            compacted_history = options.history if self._mode == "chat" else None
+            truncated_history: list[tuple[str, str]] | None = None
+            compacted_history: list[tuple[str, str]] | None = None
             if self._model_route.model_parameters.temperature is not None:
                 summary_model = self._model_route.create_model(
                     replace(self._model_route.model_parameters, temperature=None),
                     options.reasoning_config,
                 )
-                if self._max_input_tokens is not None:
+                if self._context_window is not None:
                     summary_model.profile = {
                         **(summary_model.profile or {}),
-                        "max_input_tokens": self._max_input_tokens,
+                        "max_input_tokens": self._context_window,
                     }
             summarization_model = chat_model if summary_model is None else summary_model
             summarization_middleware = create_tool_data_summarization_middleware(
@@ -615,8 +616,14 @@ class DeepAgentsProvider(AgentProvider):
                 agent_kwargs["middleware"].append(approve_tool)
                 subagent_middleware.append(approve_tool)
             agent_kwargs["subagents"] = [subagent_spec]
+            skills_middleware = None
             if skills_root is not None and _has_skills(skills_root):
+                from deepagents.middleware.skills import SkillsMiddleware
+
                 agent_kwargs["skills"] = ["/skills/"]
+                skills_middleware = SkillsMiddleware(backend=backend, sources=["/skills/"])
+                # Replace the native main-agent slot by name, retaining its order.
+                agent_kwargs["middleware"].append(skills_middleware)
                 if self._mode == "chat":
                     from langchain.agents.middleware import wrap_tool_call
                     from langgraph.config import get_stream_writer
@@ -710,56 +717,233 @@ class DeepAgentsProvider(AgentProvider):
             stream_config["callbacks"] = [generation_callback, usage]
             result_text = ""
             event_formatter = DeepAgentsEventFormatter(mode=self._mode)
-            prompt = options.prompt
-            if options.history:
-                from langchain_core.messages import (
-                    AIMessage,
-                    HumanMessage,
-                    SystemMessage,
-                    get_buffer_string,
-                )
+            from langchain_core.messages import (
+                AIMessage,
+                HumanMessage,
+                SystemMessage,
+                get_buffer_string,
+            )
+            from langchain_core.messages.utils import count_tokens_approximately
 
-                prior = [
-                    message
-                    for user, assistant in options.history
-                    for message in (HumanMessage(content=user), AIMessage(content=assistant))
-                ]
-                message_cutoff = summarization_middleware.history_cutoff(
-                    [*prior, HumanMessage(content=prompt)],
-                    SystemMessage(content=effective_system_prompt),
-                )
-                # Round forward to a whole prior turn without including the current question.
-                cutoff = min(len(options.history), (message_cutoff + 1) // 2)
-                selected_history = options.history
-                if cutoff > 0:
-                    started = time.perf_counter()
-                    yield HistoryCompressionStartEvent()
-                    summary_text = await summarization_middleware.summarize_prior_history(
-                        prior[: 2 * cutoff], config={"callbacks": [usage]}
+            rag = list(options.rag or ())
+            initial_budget = self._context_window
+
+            async def prepare_prompt(
+                system_message: Any,
+                request_tools: list[Any],
+                budget: int | None,
+            ) -> AsyncGenerator[
+                str | HistoryCompressionStartEvent | HistoryCompressionEndEvent, None
+            ]:
+                nonlocal compacted_history, truncated_history
+                prompt = options.prompt
+
+                def with_rag(text: str, extra: str = "") -> str:
+                    chunks = [chunk.text for chunk in rag]
+                    if extra:
+                        chunks.append(extra)
+                    if not chunks:
+                        return text
+                    context = "\n\n".join(chunks)
+                    return f"Retrieved context:\n{context}\n\n{text}"
+
+                def with_history(text: str, messages: list[Any]) -> str:
+                    transcript = get_buffer_string(
+                        messages, human_prefix="User", ai_prefix="Assistant"
                     )
-                    selected_history = options.history[cutoff:]
-                    if summary_text:
-                        selected_history = (
-                            ("Conversation summary", summary_text),
-                            *selected_history,
+                    return f"Conversation history:\n{transcript}\n\nCurrent question:\n{text}"
+
+                def prompt_tokens(text: str) -> int:
+                    return count_tokens_approximately(
+                        [system_message, HumanMessage(content=text)], tools=request_tools
+                    )
+
+                if budget is not None:
+                    from langchain_core.exceptions import ContextOverflowError
+
+                    if prompt_tokens(prompt) > budget:
+                        raise ContextOverflowError(
+                            "Required input exceeds the initial prompt budget."
                         )
-                        compacted_history = selected_history
-                    elif not selected_history:
-                        selected_history = options.history[-1:]
-                    yield HistoryCompressionEndEvent(
-                        duration_ms=round((time.perf_counter() - started) * 1000, 2)
-                    )
-                transcript = get_buffer_string(
-                    [
+                    first_omitted = None
+                    while rag and prompt_tokens(with_rag(prompt)) > budget:
+                        first_omitted = rag.pop()
+                    if first_omitted is not None:
+                        # Shorten only the first omitted chunk, preserving priority and provenance.
+                        text = first_omitted.text
+                        low, high = 0, len(text)
+                        while low < high:
+                            mid = (low + high + 1) // 2
+                            if prompt_tokens(with_rag(prompt, text[:mid])) <= budget:
+                                low = mid
+                            else:
+                                high = mid - 1
+                        prefix = text[:low].rstrip()
+                        # Match Service's minimum of ten tokens of useful partial context.
+                        prefix_tokens = count_tokens_approximately([HumanMessage(content=prefix)])
+                        empty_tokens = count_tokens_approximately([HumanMessage(content="")])
+                        if prefix_tokens - empty_tokens >= 10:
+                            rag.append(replace(first_omitted, text=prefix))
+
+                if options.history:
+                    prior = [
                         message
-                        for user, assistant in selected_history
+                        for user, assistant in options.history
                         for message in (HumanMessage(content=user), AIMessage(content=assistant))
-                    ],
-                    human_prefix="User",
-                    ai_prefix="Assistant",
-                )
-                prompt = f"Conversation history:\n{transcript}\n\nCurrent question:\n{prompt}"
-            input_state = {"messages": [{"role": "user", "content": prompt}]}
+                    ]
+                    message_cutoff = summarization_middleware.history_cutoff(
+                        [*prior, HumanMessage(content=with_rag(prompt))],
+                        system_message,
+                        request_tools if rag or budget is not None else None,
+                    )
+                    # Round forward to a whole prior turn without including the current question.
+                    cutoff = min(len(options.history), (message_cutoff + 1) // 2)
+                    # History fits around the RAG already admitted above. A tight
+                    # initial ceiling can require compaction before the normal trigger.
+                    if (
+                        budget is not None
+                        and prompt_tokens(with_rag(with_history(prompt, prior))) > budget
+                    ):
+                        cutoff = len(options.history)
+                    selected_history = list(options.history)
+                    if cutoff > 0:
+                        started = time.perf_counter()
+                        yield HistoryCompressionStartEvent()
+                        summary_text = await summarization_middleware.summarize_prior_history(
+                            prior[: 2 * cutoff], config={"callbacks": [usage]}
+                        )
+                        selected_history = selected_history[cutoff:]
+                        if summary_text:
+                            selected_history = [
+                                ("Conversation summary", summary_text),
+                                *selected_history,
+                            ]
+                            compacted_history = selected_history
+                        elif not selected_history:
+                            selected_history = list(options.history[-1:])
+                    history_prompt = with_history(
+                        prompt,
+                        [
+                            message
+                            for user, assistant in selected_history
+                            for message in (
+                                HumanMessage(content=user),
+                                AIMessage(content=assistant),
+                            )
+                        ],
+                    )
+                    if budget is not None and (
+                        (cutoff > 0 and compacted_history is None)
+                        or prompt_tokens(with_rag(history_prompt)) > budget
+                    ):
+                        # Use a fitting suffix of whole original turns for this call only.
+                        # A temporary fallback must not replace the caller's stored history.
+                        compacted_history = None
+                        history_prompt = prompt
+                        selected_history = []
+                        for start in range(len(prior) - 2, -1, -2):
+                            candidate = with_history(prompt, prior[start:])
+                            if prompt_tokens(with_rag(candidate)) > budget:
+                                break
+                            history_prompt = candidate
+                            selected_history = options.history[start // 2 :]
+                    if compacted_history is None and len(selected_history) < len(options.history):
+                        truncated_history = selected_history
+                    if cutoff > 0:
+                        yield HistoryCompressionEndEvent(
+                            duration_ms=round((time.perf_counter() - started) * 1000, 2)
+                        )
+                    prompt = history_prompt
+                prompt = with_rag(prompt)
+                yield prompt
+
+            initial_message_id = str(uuid.uuid4())
+            prepared_prompt: str | None = None
+            model_profile = getattr(chat_model, "profile", None)
+            has_profile_limit = (
+                isinstance(model_profile, dict)
+                and type(model_profile.get("max_input_tokens")) is int
+            )
+            if initial_budget is None and not has_profile_limit:
+                async with aclosing(
+                    prepare_prompt(SystemMessage(content=effective_system_prompt), tools, None)
+                ) as preparation:
+                    async for item in preparation:
+                        if isinstance(item, str):
+                            prepared_prompt = item
+                        else:
+                            yield item
+            else:
+                from langgraph.config import get_stream_writer
+
+                async def prepare_initial_request(
+                    request: Any,
+                    native_budget: int | None,
+                ) -> Any:
+                    nonlocal prepared_prompt
+                    messages = request.messages
+                    if not messages or messages[0].id != initial_message_id:
+                        return request
+                    if prepared_prompt is None:
+                        budget = initial_budget
+                        if budget is not None:
+                            output_caps = (
+                                request.model_settings.get(key, getattr(request.model, key, None))
+                                for key in (
+                                    "max_tokens",
+                                    "max_completion_tokens",
+                                    "max_output_tokens",
+                                )
+                            )
+                            budget -= max(
+                                (
+                                    value
+                                    for value in output_caps
+                                    if type(value) is int and value > 0
+                                ),
+                                default=self._model_route.model_parameters.max_output_tokens or 0,
+                            )
+                            if tools:
+                                # Reserve half the input allowance for later host-tool activity.
+                                budget -= budget // 2
+                        if native_budget is not None:
+                            budget = (
+                                min(budget, native_budget) if budget is not None else native_budget
+                            )
+                        # Skills inject metadata downstream. Preview only for the count;
+                        # let the normal middleware apply it once on the real request.
+                        preview = (
+                            skills_middleware.modify_request(request)
+                            if skills_middleware is not None
+                            else request
+                        )
+                        async with aclosing(
+                            prepare_prompt(preview.system_message, request.tools, budget)
+                        ) as preparation:
+                            async for item in preparation:
+                                if isinstance(item, str):
+                                    prepared_prompt = item
+                                else:
+                                    get_stream_writer()(item)
+                    # Graph state retains the original turn. Reapply fitted text on
+                    # later model calls until native compaction removes that turn.
+                    return request.override(
+                        messages=[
+                            messages[0].model_copy(update={"content": prepared_prompt}),
+                            *messages[1:],
+                        ]
+                    )
+
+                summarization_middleware.prepare_initial_request = prepare_initial_request
+            input_state = {
+                "messages": [
+                    {
+                        "role": "user",
+                        "id": initial_message_id,
+                        "content": options.prompt if prepared_prompt is None else prepared_prompt,
+                    }
+                ]
+            }
 
             def flush_pending_tool_calls() -> list[ProviderEvent]:
                 events = event_formatter.flush_tool_calls()
@@ -814,6 +998,8 @@ class DeepAgentsProvider(AgentProvider):
                             data,
                             (
                                 SkillLoadStartedEvent,
+                                HistoryCompressionStartEvent,
+                                HistoryCompressionEndEvent,
                                 ApprovalRequestedEvent,
                                 ContinuationRequestedEvent,
                             ),
@@ -962,6 +1148,7 @@ class DeepAgentsProvider(AgentProvider):
         yield ResultEvent(
             text=result_text,
             referenced_documents=tuple(state.citations.values()),
+            used_rag=rag,
             step_limit_recovered=recovered,
             input_tokens=summary.input_tokens,
             output_tokens=summary.output_tokens,
@@ -970,4 +1157,5 @@ class DeepAgentsProvider(AgentProvider):
             peak_input_tokens=summary.peak_input_tokens,
             response_model=summary.model,
             compacted_history=compacted_history,
+            truncated_history=truncated_history,
         )
